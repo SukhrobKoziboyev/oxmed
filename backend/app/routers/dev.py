@@ -181,3 +181,17 @@ class DevCredIn(BaseModel):
 @router.get("/whoami")
 def dev_whoami(current_user: models.User = Depends(require_dev)):
     return {"login": auth.DEV_LOGIN, "role": auth.ROLE_DEV}
+
+
+# ---------------------------------------------------------------------------- v13.53: KUNLIK ZAXIRA
+@router.get("/backup")
+def backup_status(_: models.User = Depends(require_dev)):
+    from .. import daily_backup
+    return daily_backup.status()
+
+
+@router.post("/backup/send")
+def backup_send(_: models.User = Depends(require_dev)):
+    from .. import daily_backup
+    daily_backup.send_async(manual=True)
+    return {"ok": True}

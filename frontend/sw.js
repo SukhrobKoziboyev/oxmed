@@ -95,6 +95,16 @@ self.addEventListener('message', (event) => {
 self.addEventListener('push', (event) => {
     let d = {};
     try { d = event.data ? event.data.json() : {}; } catch (e) { d = { body: event.data ? event.data.text() : '' }; }
+    if (d.kind === 'task') { // v13.49: topshiriq (yangi / bajarildi / qaytarildi ...)
+        event.waitUntil((async () => {
+            try { if (self.navigator.setAppBadge) await self.navigator.setAppBadge(1); } catch (e) {}
+            await self.registration.showNotification(d.title || 'OXMED — topshiriq', {
+                body: d.body || '', icon: '/icon-ox-192.png', badge: '/icon-ox-192.png', vibrate: [120, 60, 120],
+                tag: d.tag || 'task', renotify: true, data: { url: d.url || '/', task: d.task || null },
+            });
+        })());
+        return;
+    }
     if (d.kind === 'chat') { // v13.0: chatdagi yangi xabar
         event.waitUntil((async () => {
             try { if (self.navigator.setAppBadge) await self.navigator.setAppBadge(1); } catch (e) {}
@@ -123,6 +133,15 @@ self.addEventListener('push', (event) => {
 // Bildirishnoma bosilganda ilovani ochish
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
+    const task = event.notification.data && event.notification.data.task;
+    if (task) { // v13.49: topshiriq — ochiq ilovada topshiriqlarni ochamiz
+        event.waitUntil((async () => {
+            const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+            for (const c of all) { if ('focus' in c) { c.postMessage({ type: 'open-task', task }); return c.focus(); } }
+            if (self.clients.openWindow) return self.clients.openWindow('/?task=' + task);
+        })());
+        return;
+    }
     const chat = event.notification.data && event.notification.data.chat;
     if (chat) { // v13.0: chat xabari — ochiq ilovada suhbatni ochamiz
         event.waitUntil((async () => {

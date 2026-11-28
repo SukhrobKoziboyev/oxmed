@@ -204,6 +204,66 @@ def edit_student(
 
 
 # =====================================================================
+# v13.47: REPETITOR ↔ MAKTAB — o'quvchini boshqa turga o'tkazish. O'quvchi O'CHIRILMAYDI va qayta yaratilmaydi:
+# to'lovlari, ulushlar, qarzlar, yo'qlama tarixi joyida (eski to'lovlarda o'sha paytdagi turi saqlanadi).
+# =====================================================================
+class ChangeTypeIn(BaseModel):
+    type: str                          # school | repetitor
+    class_name: Optional[str] = None   # maktabga o'tganda — majburiy
+    teacher_id: Optional[int] = None   # repetitorga o'tganda — ixtiyoriy
+    group_id: Optional[int] = None
+
+
+@router.post("/{student_id}/change-type")
+def change_type(student_id: int, payload: ChangeTypeIn, current_user: models.User = Depends(auth.require_perm('students')),
+                db: Session = Depends(get_db)):
+    st = db.query(models.Student).filter(models.Student.id == student_id).first()
+    if not st:
+        raise HTTPException(status_code=404, detail="O'quvchi topilmadi!")
+    if st.archived_at is not None:
+        raise HTTPException(status_code=400, detail="Bu o'quvchi arxivda — avval arxivdan qaytaring")
+    if payload.type not in ("school", "repetitor"):
+        raise HTTPException(status_code=400, detail="Turi noto'g'ri!")
+    if payload.type == st.type:
+        raise HTTPException(status_code=400, detail="O'quvchi allaqachon shu turda")
+    before = _stu_where(st)
+    removed_links = []
+    if payload.type == "school":
+        cls = (payload.class_name or "").strip()
+        if not cls:
+            raise HTTPException(status_code=400, detail="Sinfni tanlang!")
+        st.type, st.class_name = "school", cls[:16]
+        st.subject_name = st.teacher_name = st.group_label = None
+        # repetitor o'qituvchilar ro'yxatidan chiqadi (bog'lanishlar); to'lovdan ajratilgan ulushlar tarixi joyida
+        for link in db.query(models.StudentTeacher).filter(models.StudentTeacher.student_id == st.id).all():
+            t = db.query(models.Teacher).filter(models.Teacher.id == link.teacher_id).first()
+            removed_links.append(t.name if t else str(link.teacher_id))
+            db.delete(link)
+    else:
+        st.type, st.class_name = "repetitor", None
+        st.subject_name = st.teacher_name = st.group_label = None
+        if payload.teacher_id:
+            teacher = db.query(models.Teacher).filter(models.Teacher.id == payload.teacher_id).first()
+            if not teacher or teacher.is_staff or not teacher.subject:
+                raise HTTPException(status_code=400, detail="O'qituvchi topilmadi!")
+            group = None
+            if payload.group_id:
+                group = db.query(models.Group).filter(models.Group.id == payload.group_id).first()
+                if not group or group.teacher_id != teacher.id:
+                    raise HTTPException(status_code=400, detail="Guruh topilmadi yoki bu o'qituvchiga tegishli emas!")
+            st.subject_name, st.teacher_name = teacher.subject.name, teacher.name
+            st.group_label = format_group_label(group) if group else None
+        elif payload.group_id:
+            raise HTTPException(status_code=400, detail="Guruh tanlash uchun avval o'qituvchini tanlang!")
+    db.commit()
+    db.refresh(st)
+    audit_note(f"O'quvchi turini o'zgartirdi: {st.last_name} {st.first_name} — {before} → {_stu_where(st)}"
+               + (f" (o'qituvchilar ro'yxatidan chiqdi: {', '.join(removed_links)})" if removed_links else "")
+               + " — to'lovlar va tarix saqlandi", cat="stu", entity="student", entity_id=st.id)
+    return _student_to_out(st)
+
+
+# =====================================================================
 # v12.5: ARXIV — markazdan ketgan o'quvchilar. O'quvchi O'CHIRILMAYDI: to'lovlari, ulushlar, qarz, yo'qlama
 # tarixi joyida qoladi (kassa va o'qituvchi balansi o'zgarmaydi). Faqat ro'yxatlardan yashiriladi.
 # =====================================================================
@@ -421,6 +481,20 @@ def merge_student(
     if not dst.phone2 and phone9(src.phone) and phone9(src.phone) != phone9(dst.phone):
         dst.phone2 = src.phone
     db.query(models.SmsLog).filter(models.SmsLog.student_id == src.id).update({"student_id": dst.id}, synchronize_session=False)
+    # v13.56: kabinet logini, test natijalari, maktab yo'qlamasi ham qoladiganiga o'tadi (bir xil kun/test bo'lsa — qoladiganiniki)
+    if not db.query(models.User).filter(models.User.role == auth.ROLE_STUDENT, models.User.student_id == dst.id).first():
+        db.query(models.User).filter(models.User.role == auth.ROLE_STUDENT, models.User.student_id == src.id).update(
+            {"student_id": dst.id}, synchronize_session=False)
+    got_t = {r.test_id for r in db.query(models.TeacherTestResult).filter(models.TeacherTestResult.student_id == dst.id).all()}
+    for r in db.query(models.TeacherTestResult).filter(models.TeacherTestResult.student_id == src.id).all():
+        if r.test_id not in got_t:
+            r.student_id = dst.id
+            got_t.add(r.test_id)
+    got_d = {a.date for a in db.query(models.SchoolAttendance).filter(models.SchoolAttendance.student_id == dst.id).all()}
+    for a in db.query(models.SchoolAttendance).filter(models.SchoolAttendance.student_id == src.id).all():
+        if a.date not in got_d:
+            a.student_id = dst.id
+            got_d.add(a.date)
     audit_note(f"Ikki o'quvchini birlashtirdi: {src.last_name} {src.first_name} → {dst.last_name} {dst.first_name} ({moved_pay} ta to'lov o'tdi)",
                cat="stu", entity="student", entity_id=dst.id)
     db.flush()

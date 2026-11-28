@@ -16,6 +16,9 @@ from .routers import recycle as recycle_router
 from .routers import backup as backup_router
 from .routers import salary as salary_router
 from .routers import teacher_self as teacher_self_router
+from .routers import teacher_tests as teacher_tests_router
+from .routers import tg_bot as tg_bot_router
+from .routers import prospects as prospects_router
 from .routers import webauthn_auth as webauthn_router
 from .routers import staff as staff_router
 from .routers import dues as dues_router
@@ -31,6 +34,7 @@ from .routers import audit as audit_router   # v13.15: oxirgi amallar
 from .routers import weather as weather_router   # v13.21: kunga moslash (ob-havo)
 from .routers import cash as cash_router   # v13.25: bugungi tushum, "to'lovni oldim"
 from .routers import dev as dev_router   # v13.26: DASTURCHI (yashirin) — SMS hisobini to'ldirish
+from .routers import student_portal as student_portal_router   # v13.56: O'QUVCHI KABINETI
 
 app = FastAPI(
     title="O'quv Markaz Boshqaruv Tizimi API",
@@ -73,6 +77,13 @@ app.include_router(recycle_router.router)
 app.include_router(backup_router.router)
 app.include_router(salary_router.router)
 app.include_router(teacher_self_router.router)
+app.include_router(teacher_tests_router.router)
+app.include_router(tg_bot_router.router)
+app.include_router(prospects_router.router)
+from .routers import staff_attendance as staff_att_router   # v13.48
+app.include_router(staff_att_router.router)
+from .routers import tasks as tasks_router   # v13.49
+app.include_router(tasks_router.router)
 app.include_router(webauthn_router.router)
 app.include_router(staff_router.router)
 app.include_router(dues_router.router)
@@ -88,6 +99,8 @@ app.include_router(audit_router.router)
 app.include_router(weather_router.router)
 app.include_router(cash_router.router)
 app.include_router(dev_router.router)
+app.include_router(student_portal_router.admin_router)
+app.include_router(student_portal_router.router)
 
 
 @app.on_event("startup")
@@ -98,6 +111,9 @@ def on_startup():
     # v9.1: yangi versiya yuklansa — hammaga avtomatik bildirishnoma
     from .routers.push import start_update_watcher
     start_update_watcher()
+    # v13.37: Telegram bot (yo'qlama PDF'i guruhga) — token bo'lmasa ishlamaydi
+    from .telegram_bot import start_bot
+    start_bot()
 
 
 def _run_light_migrations():
@@ -150,6 +166,9 @@ def _run_light_migrations():
         "ALTER TABLE teachers ADD COLUMN IF NOT EXISTS perms JSON",
         # v13.15: oxirgi amallar — rahbar qaysigacha ko'rgan (qizil belgi uchun)
         "ALTER TABLE users ADD COLUMN IF NOT EXISTS audit_seen_id INTEGER",
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS acts_teacher_id INTEGER",
+        # v13.56: o'quvchi kabineti — login qaysi o'quvchiga tegishli
+        "ALTER TABLE users ADD COLUMN IF NOT EXISTS student_id INTEGER REFERENCES students(id) ON DELETE CASCADE",
         "UPDATE students SET archive_kind = 'left' WHERE archived_at IS NOT NULL AND archive_kind IS NULL",
         # v8.6: o'quvchining qo'shimcha telefon raqami
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS phone2 VARCHAR(32)",
@@ -160,6 +179,20 @@ def _run_light_migrations():
         "ALTER TABLE students ADD COLUMN IF NOT EXISTS returned_at BIGINT",
         # v12.6: maktab yo'qlamasi — rahbar belgilagan kelish vaqti
         "ALTER TABLE settings ADD COLUMN IF NOT EXISTS att_deadline VARCHAR(5)",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS staff_att_deadline VARCHAR(5)",   # v13.48
+        "ALTER TABLE teachers ADD COLUMN IF NOT EXISTS att_time VARCHAR(5)",            # v13.48
+        "ALTER TABLE cash_handovers ADD COLUMN IF NOT EXISTS for_date VARCHAR(10)",      # v13.52
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_chat_id VARCHAR(32)",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_chat_title VARCHAR(255)",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_enabled BOOLEAN",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_send_time VARCHAR(5)",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_days JSONB",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_last_sent VARCHAR(10)",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_last_result TEXT",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_link_code VARCHAR(12)",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_link_exp BIGINT",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_allow_ids JSONB",
+        "ALTER TABLE settings ADD COLUMN IF NOT EXISTS tg_writer_ids JSONB",
         # v13.17: yo'qlama — tahrirlangan belgisi
         "ALTER TABLE school_attendance ADD COLUMN IF NOT EXISTS edited_at BIGINT",
         "ALTER TABLE school_attendance ADD COLUMN IF NOT EXISTS edited_by VARCHAR(64)",

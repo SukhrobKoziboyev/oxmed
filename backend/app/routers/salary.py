@@ -114,6 +114,41 @@ def salary_overview(
     return result
 
 
+# v13.48: OY BO'YICHA — tanlangan oy uchun har bir o'qituvchi/xodim qancha olishi kerak (faqat o'qish)
+@router.get("/months")
+def salary_months(
+    ym: str = None,
+    current_user: models.User = Depends(auth.require_staff),
+    db: Session = Depends(get_db),
+):
+    import re as _re
+    now = now_uz()
+    cur = f"{now.year:04d}-{now.month:02d}"
+    if ym and not _re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym):
+        raise HTTPException(status_code=400, detail="Oy noto'g'ri")
+    ym = ym or cur
+    for t in db.query(models.Teacher).all():
+        ledger.ensure_staff_accruals(db, t)
+    data = ledger.month_breakdown(db)
+    months = {cur}
+    sy = now.year if now.month >= 9 else now.year - 1          # joriy o'quv yili: Sentabr–Avgust
+    months.update(ledger._periods(f"{sy:04d}-09", f"{sy + 1:04d}-08"))
+    for per in data.values():
+        months.update(k for k, v in per.items() if any(v.values()))
+    teachers = {}
+    for tid, per in data.items():
+        c = per.get(ym) or {"shares": 0, "salary": 0, "given": 0, "returned": 0}
+        before = sum(v["shares"] + v["salary"] - v["given"] + v["returned"] for k, v in per.items() if k < ym)
+        teachers[tid] = dict(c, earned=c["shares"] + c["salary"],
+                             balance=c["shares"] + c["salary"] - c["given"] + c["returned"],
+                             before=before)
+    return {
+        "ym": ym, "label": ledger.period_label(ym), "current": cur,
+        "months": [{"ym": m, "label": ledger.period_label(m)} for m in sorted(months, reverse=True)],
+        "teachers": teachers,
+    }
+
+
 # v12.3: "O'quvchilar / To'lagan / To'lamagan" ustiga bosilganda — ro'yxat (faqat o'qish, hisob-kitobga tegmaydi)
 @router.get("/teacher/{teacher_id}/students")
 def teacher_students_list(

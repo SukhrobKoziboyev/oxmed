@@ -101,7 +101,7 @@ def set_access(teacher_id: int, data: AccessIn, current_user: models.User = Depe
         t.salary_start = start if t.monthly_salary else t.salary_start
         if data.position is not None:
             t.position = " ".join(data.position.split())[:128] or None
-    _PN = {"pay": "To'lov kiritish", "hist": "To'lovlar tarixi", "bt": "Umumiy jadval", "students": "O'quvchilar", "att": "Yo'qlama", "sms": "SMS", "exp": "Xarajatlar"}
+    _PN = {"pay": "To'lov kiritish", "hist": "To'lovlar tarixi", "bt": "Umumiy jadval", "students": "O'quvchilar", "att": "O'quvchilar yo'qlamasi", "tatt": "O'qituvchilar yo'qlamasi", "sms": "SMS", "exp": "Xarajatlar"}
     audit_note(f"Ruxsatlarni o'zgartirdi: {t.name} — " + (", ".join(_PN[k] for k in perms) if perms else "hech qaysi menyu ochiq emas")
                + (f"; qo'shimcha oylik {_m(t.monthly_salary)} so'm ({t.salary_start} dan)" if (not t.is_staff and t.monthly_salary) else ""),
                cat="login", entity="teacher", entity_id=t.id)

@@ -428,6 +428,8 @@ class TeacherDashboardStudentOut(BaseModel):
     payments: list = []   # v10.8: [{month, amount, date_str}] — eng yangisi birinchi
     source: str = "own"  # v10.9: own | link | pay
     added_by: Optional[str] = None
+    class_name: Optional[str] = None   # v13.35: sinfi (bo'lsa)
+    phone2: Optional[str] = None
 
 
 class TeacherDashboardOut(BaseModel):

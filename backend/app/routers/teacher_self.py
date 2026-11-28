@@ -120,7 +120,7 @@ def teacher_dashboard(
             payments=[{"month": p.month, "share": int(share or 0),
                        "date_str": schemas.PaymentOut.from_orm(p).date_str or ""}
                       for p, share in sorted(pays, key=lambda x: x[0].timestamp or 0, reverse=True)],
-            source=source,
+            source=source, class_name=st.class_name, phone2=st.phone2,
         ))
     students = entries
 
@@ -178,6 +178,37 @@ def my_ledger(
     return ledger.teacher_ledger(db, teacher, hide_payment_amount=True)
 
 
+@router.get("/months")
+def my_months(
+    ym: Optional[str] = None,
+    current_user: models.User = Depends(auth.require_teacher),
+    db: Session = Depends(get_db),
+):
+    """v13.48: o'qituvchi/xodim — tanlangan OY uchun qancha olishi kerak (faqat o'zinikini, faqat o'qish).
+    Hisob /api/salary/months bilan aynan bir xil (ledger.month_breakdown)."""
+    from ..utils import now_uz
+    teacher = db.query(models.Teacher).filter(models.Teacher.id == current_user.teacher_id).first()
+    if not teacher:
+        raise HTTPException(status_code=404, detail="O'qituvchi topilmadi!")
+    now = now_uz()
+    cur = f"{now.year:04d}-{now.month:02d}"
+    if ym and not re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym):
+        raise HTTPException(status_code=400, detail="Oy noto'g'ri")
+    ym = ym or cur
+    ledger.ensure_staff_accruals(db, teacher)
+    per = ledger.month_breakdown(db, [teacher.id]).get(teacher.id, {})
+    sy = now.year if now.month >= 9 else now.year - 1
+    months = {cur, *ledger._periods(f"{sy:04d}-09", f"{sy + 1:04d}-08")}
+    months.update(k for k, v in per.items() if any(v.values()))
+    c = per.get(ym) or {"shares": 0, "salary": 0, "given": 0, "returned": 0}
+    before = sum(v["shares"] + v["salary"] - v["given"] + v["returned"] for k, v in per.items() if k < ym)
+    total = sum(v["shares"] + v["salary"] - v["given"] + v["returned"] for v in per.values())
+    return {"ym": ym, "label": ledger.period_label(ym), "current": cur,
+            "months": [{"ym": m, "label": ledger.period_label(m)} for m in sorted(months, reverse=True)],
+            "me": dict(c, earned=c["shares"] + c["salary"], balance=c["shares"] + c["salary"] - c["given"] + c["returned"],
+                       before=before, total=total)}
+
+
 # =====================================================================
 # v10.4: O'QITUVCHI O'ZI — guruhlarini va o'quvchilarini qo'shadi
 #   * faqat fan o'qituvchisi (xodim — farrosh, zam direktor... — emas);
@@ -220,14 +251,7 @@ def my_groups(current_user: models.User = Depends(auth.require_teacher), db: Ses
 @router.post("/groups")
 def add_my_group(data: MyGroupIn, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
     t = _my_teacher(db, current_user)
-    if data.day_type not in ("toq", "juft", "harkuni"):
-        raise HTTPException(status_code=400, detail="Kunlarni tanlang!")
-    a, b = (data.start or "").strip(), (data.end or "").strip()
-    if not _TIME.match(a) or not _TIME.match(b):
-        raise HTTPException(status_code=400, detail="Vaqtni to'g'ri kiriting (masalan 14:00)")
-    a, b = a.zfill(5), b.zfill(5)
-    if a >= b:
-        raise HTTPException(status_code=400, detail="Tugash vaqti boshlanishidan keyin bo'lishi kerak!")
+    a, b = _validate_group(data)
     if db.query(models.Group).filter(models.Group.teacher_id == t.id, models.Group.day_type == data.day_type,
                                      models.Group.start_time == a, models.Group.end_time == b).first():
         raise HTTPException(status_code=400, detail="Bunday guruh allaqachon bor!")
@@ -239,20 +263,152 @@ def add_my_group(data: MyGroupIn, current_user: models.User = Depends(auth.requi
     return {**_group_out(g), "students": 0}
 
 
-@router.delete("/groups/{gid}")
-def delete_my_group(gid: int, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
-    t = _my_teacher(db, current_user)
+def _validate_group(data: "MyGroupIn"):
+    if data.day_type not in ("toq", "juft", "harkuni"):
+        raise HTTPException(status_code=400, detail="Kunlarni tanlang!")
+    a, b = (data.start or "").strip(), (data.end or "").strip()
+    if not _TIME.match(a) or not _TIME.match(b):
+        raise HTTPException(status_code=400, detail="Vaqtni to'g'ri kiriting (masalan 14:00)")
+    a, b = a.zfill(5), b.zfill(5)
+    if a >= b:
+        raise HTTPException(status_code=400, detail="Tugash vaqti boshlanishidan keyin bo'lishi kerak!")
+    return a, b
+
+
+def _my_group(db: Session, t: models.Teacher, gid: int) -> models.Group:
     g = db.query(models.Group).filter(models.Group.id == gid, models.Group.teacher_id == t.id).first()
     if not g:
         raise HTTPException(status_code=404, detail="Guruh topilmadi!")
+    return g
+
+
+def _set_student_group(db: Session, t: models.Teacher, st: models.Student, source: str, label, by: str):
+    """v13.35: o'quvchining SHU o'qituvchidagi guruhini o'zgartirish (faqat guruh yorlig'i — to'lov/ulush tegilmaydi).
+    own — students.group_label; link — student_teachers.group_label; pay — (guruh berilsa) biriktirish yozuvi yaratiladi."""
+    if source == "own":
+        st.group_label = label
+    elif source == "link":
+        link = db.query(models.StudentTeacher).filter(models.StudentTeacher.student_id == st.id,
+                                                      models.StudentTeacher.teacher_id == t.id).first()
+        if link:
+            link.group_label = label
+    elif label:
+        db.add(models.StudentTeacher(student_id=st.id, teacher_id=t.id, group_label=label, added_by=by, added_at=now_timestamp_ms()))
+
+
+def _relabel(db: Session, t: models.Teacher, old: str, new):
+    """Guruh nomi (kun/vaqt) o'zgarsa yoki guruh tozalansa — shu o'qituvchining shu yorliqli o'quvchilari."""
+    n = 0
+    for st, src, gl in my_students(db, t):
+        if gl == old:
+            _set_student_group(db, t, st, src, new, "")
+            n += 1
+    return n
+
+
+@router.put("/groups/{gid}")
+def edit_my_group(gid: int, data: MyGroupIn, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    """v13.35: guruh kunlari/vaqtini tahrirlash — o'quvchilar shu guruhda qoladi."""
+    t = _my_teacher(db, current_user)
+    g = _my_group(db, t, gid)
+    a, b = _validate_group(data)
+    if db.query(models.Group).filter(models.Group.teacher_id == t.id, models.Group.id != g.id, models.Group.day_type == data.day_type,
+                                     models.Group.start_time == a, models.Group.end_time == b).first():
+        raise HTTPException(status_code=400, detail="Bunday guruh allaqachon bor!")
+    old = format_group_label(g)
+    g.day_type, g.start_time, g.end_time = data.day_type, a, b
+    new = format_group_label(g)
+    n = _relabel(db, t, old, new) if old != new else 0
+    db.commit()
+    audit_note(f"Guruhni tahrirladi: {old} → {new}" + (f" ({n} ta o'quvchi)" if n else ""), cat="stu", entity="group", entity_id=g.id)
+    return {**_group_out(g), "students": n}
+
+
+@router.post("/groups/{gid}/clear")
+def clear_my_group(gid: int, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    """v13.35: guruhni tozalash — hamma o'quvchilari "Guruhsiz"ga o'tadi (bazadan o'chmaydi)."""
+    t = _my_teacher(db, current_user)
+    g = _my_group(db, t, gid)
     label = format_group_label(g)
-    n = sum(1 for _, _, gl in my_students(db, t) if gl == label)
-    if n:
-        raise HTTPException(status_code=400, detail=f"Bu guruhda {n} ta o'quvchi bor — avval ularni boshqa guruhga o'tkazing yoki rahbarga ayting")
-    audit_note(f"Guruhni o'chirdi: {label}", cat="stu", entity="group", entity_id=g.id)
+    n = _relabel(db, t, label, None)
+    db.commit()
+    audit_note(f"Guruhni tozaladi: {label} — {n} ta o'quvchi guruhsizga o'tdi", cat="stu", entity="group", entity_id=g.id)
+    return {"ok": True, "moved": n}
+
+
+@router.delete("/groups/{gid}")
+def delete_my_group(gid: int, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    """v13.35: guruhni o'chirish — o'quvchilari bo'lsa "Guruhsiz"ga o'tadi (o'quvchilar o'chmaydi)."""
+    t = _my_teacher(db, current_user)
+    g = _my_group(db, t, gid)
+    label = format_group_label(g)
+    n = _relabel(db, t, label, None)
+    audit_note(f"Guruhni o'chirdi: {label}" + (f" ({n} ta o'quvchi guruhsizga o'tdi)" if n else ""), cat="stu", entity="group", entity_id=g.id)
     db.delete(g)
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "moved": n}
+
+
+class MoveIn(BaseModel):
+    student_ids: list[int] = Field(default_factory=list)
+    group_id: Optional[int] = None   # None — guruhsiz (guruhdan chiqarish)
+
+
+@router.post("/students/move")
+def move_my_students(data: MoveIn, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    """v13.35: tanlangan o'quvchilarni boshqa guruhga o'tkazish (eski guruhida qolmaydi) yoki guruhdan chiqarish."""
+    t = _my_teacher(db, current_user)
+    label = format_group_label(_my_group(db, t, data.group_id)) if data.group_id else None
+    want = set(data.student_ids or [])
+    if not want:
+        raise HTTPException(status_code=400, detail="O'quvchi tanlanmagan")
+    names = []
+    for st, src, gl in my_students(db, t):
+        if st.id in want:
+            if gl != label:
+                _set_student_group(db, t, st, src, label, current_user.username)
+            names.append(f"{st.last_name} {st.first_name}")
+    if len(names) != len(want):
+        raise HTTPException(status_code=400, detail="Ba'zi o'quvchilar sizning ro'yxatingizda emas")
+    db.commit()
+    audit_note((f"{len(names)} ta o'quvchini \"{label}\" guruhiga o'tkazdi" if label else f"{len(names)} ta o'quvchini guruhdan chiqardi (guruhsiz)")
+               + ": " + ", ".join(names[:8]) + (" ..." if len(names) > 8 else ""), cat="stu", entity="group", entity_id=data.group_id)
+    return {"ok": True, "moved": len(names), "group_label": label}
+
+
+class RemoveIn(BaseModel):
+    student_ids: list[int] = Field(default_factory=list)
+
+
+@router.post("/students/remove")
+def remove_my_students(data: RemoveIn, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    """v13.35: o'quvchini O'Z RO'YXATIMDAN olib tashlash (bazadan o'chmaydi, to'lovlari/ulushlari tegilmaydi).
+    Sizga to'lovdan ulush ajratilgan o'quvchi ro'yxatdan chiqmaydi (hisob-kitob uchun) — faqat guruhsiz qoladi."""
+    t = _my_teacher(db, current_user)
+    want = set(data.student_ids or [])
+    if not want:
+        raise HTTPException(status_code=400, detail="O'quvchi tanlanmagan")
+    removed, kept = [], []
+    for st, src, gl in my_students(db, t):
+        if st.id not in want:
+            continue
+        nm = f"{st.last_name} {st.first_name}"
+        has_share = db.query(models.PaymentAllocation).join(models.Payment, models.Payment.id == models.PaymentAllocation.payment_id) \
+            .filter(models.PaymentAllocation.teacher_id == t.id, models.Payment.student_id == st.id).first() is not None
+        if has_share:
+            _set_student_group(db, t, st, src, None, "")
+            kept.append(nm)
+            continue
+        if src == "link":
+            db.query(models.StudentTeacher).filter(models.StudentTeacher.student_id == st.id, models.StudentTeacher.teacher_id == t.id).delete()
+        elif src == "own":
+            st.teacher_name = st.subject_name = st.group_label = None
+        removed.append(nm)
+    db.commit()
+    if removed:
+        audit_note(f"{len(removed)} ta o'quvchini o'z ro'yxatidan chiqardi (bazada qoldi): " + ", ".join(removed[:8]) + (" ..." if len(removed) > 8 else ""),
+                   cat="stu", entity="student")
+    return {"ok": True, "removed": removed, "kept": kept}
 
 
 class MyStudentIn(BaseModel):
@@ -337,3 +493,32 @@ def remove_my_link(sid: int, current_user: models.User = Depends(auth.require_te
     db.commit()
     return {"ok": True}
 
+
+
+# =====================================================================
+# v13.47: O'QUVCHI QIDIRISH (o'qituvchi "O'quvchi qo'shish" oynasi) — ism yoki familiyaning bir qismini yozadi,
+# bazadagi o'quvchilar chiqadi, bosilsa — guruhiga biriktiriladi. Telefon to'liq ko'rsatilmaydi (yashirilgan).
+# =====================================================================
+@router.get("/student-search")
+def search_students(q: str = "", current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    from ..student_links import canon
+    t = _my_teacher(db, current_user)
+    words = [canon(w) for w in (q or "").split() if canon(w)]
+    if not words or sum(len(w) for w in words) < 2:
+        return {"items": []}
+    mine = {st.id for st, _, _ in my_students(db, t)}
+    out = []
+    for st in db.query(models.Student).filter(models.Student.archived_at.is_(None)).all():
+        toks = [canon(st.first_name), canon(st.last_name)]
+        if all(any(tok.startswith(w) or (len(w) >= 3 and w in tok) for tok in toks) for w in words):
+            d = re.sub(r"\D", "", st.phone or "")[-9:]
+            score = sum(1 for w in words for tok in toks if tok.startswith(w))
+            out.append((score, {
+                "id": st.id, "name": f"{st.last_name} {st.first_name}",
+                "phone_masked": f"+998 {d[:2]} *** ** {d[-2:]}" if len(d) == 9 else "",
+                "where": (f"maktab, {st.class_name}" if st.type == "school" else
+                          ("repetitor" + (f" • {st.subject_name} — {st.teacher_name}" if st.teacher_name else ""))),
+                "in_my_list": st.id in mine,
+            }))
+    out.sort(key=lambda x: (-x[0], x[1]["name"].lower()))
+    return {"items": [o for _, o in out[:15]], "total": len(out)}

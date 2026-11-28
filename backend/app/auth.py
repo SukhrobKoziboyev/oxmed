@@ -2,7 +2,7 @@ import os
 import datetime
 from typing import Optional
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import jwt, JWTError
 from passlib.context import CryptContext
@@ -159,7 +159,15 @@ def _dev_user() -> "models.User":
     return u
 
 
+# v13.56: O'QUVCHI KABINETI. O'quvchi FAQAT o'z sahifasi API'sidan foydalanadi — boshqa hamma joy 403
+# (to'lovlar, o'quvchilar ro'yxati, o'qituvchilar, sozlamalar ... hech biri ochilmaydi).
+ROLE_STUDENT = "O'quvchi"
+STUDENT_ALLOWED = ("/api/student/", "/api/auth/my-credentials", "/api/auth/change-my-credentials",
+                   "/api/push/", "/api/weather", "/api/webauthn/", "/api/health")
+
+
 def get_current_user(
+    request: Request,
     credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
     db: Session = Depends(get_db),
 ) -> models.User:
@@ -171,6 +179,10 @@ def get_current_user(
     user = db.query(models.User).filter(models.User.username == username).first()
     if not user:
         raise HTTPException(status_code=401, detail="Foydalanuvchi topilmadi.")
+    if user.role == ROLE_STUDENT:
+        path = request.url.path
+        if not any(path == a or path.startswith(a) for a in STUDENT_ALLOWED):
+            raise HTTPException(status_code=403, detail="Sizda ruxsat yo'q!")
     return user
 
 
@@ -201,7 +213,7 @@ ROLE_ATT = "Yo'qlamachi"
 
 
 # v13.13: BITTA LOGIN — RUXSATLAR. Rahbar o'qituvchi/xodimga menyularni ochib beradi (teachers.perms).
-PERM_KEYS = ("pay", "hist", "bt", "students", "att", "sms", "exp")
+PERM_KEYS = ("pay", "hist", "bt", "students", "att", "tatt", "sms", "exp")   # v13.48: tatt — o'qituvchilar yo'qlamasi
 
 
 def user_perms(db: Session, user: models.User) -> set:
@@ -243,9 +255,29 @@ def require_expense_user(current_user: models.User = Depends(get_current_user),
     raise HTTPException(status_code=403, detail="Sizda ruxsat yo'q!")
 
 
+def teacher_proxy(user: models.User) -> models.User:
+    """v13.44: rahbar o'z o'qituvchi kabinetida — bazaga YOZILMAYDIGAN vaqtinchalik nusxa (rol O'qituvchi,
+    teacher_id = rahbar tanlagan o'qituvchi yozuvi). Haqiqiy foydalanuvchi o'zgarmaydi."""
+    return models.User(id=user.id, username=user.username, password_hash=user.password_hash or "",
+                       role="O'qituvchi", teacher_id=user.acts_teacher_id)
+
+
+def require_student(current_user: models.User = Depends(get_current_user), db: Session = Depends(get_db)) -> models.User:
+    """v13.56: faqat o'quvchi (o'z kabineti). O'quvchi arxivga tushgan (ketgan/bitirgan) bo'lsa — kirish yopiladi."""
+    if current_user.role != ROLE_STUDENT or not current_user.student_id:
+        raise HTTPException(status_code=403, detail="Faqat o'quvchilar uchun!")
+    st = db.query(models.Student).filter(models.Student.id == current_user.student_id).first()
+    if not st or st.archived_at is not None:
+        raise HTTPException(status_code=403, detail="Kabinetingiz yopilgan. Markaz bilan bog'laning.")
+    return current_user
+
+
 def require_teacher(current_user: models.User = Depends(get_current_user)) -> models.User:
     """YANGI: O'qituvchining shaxsiy kabineti uchun - faqat 'O'qituvchi'
-    roli bilan kirgan va teacher_id biriktirilgan foydalanuvchilarga ruxsat."""
+    roli bilan kirgan va teacher_id biriktirilgan foydalanuvchilarga ruxsat.
+    v13.44: rahbar o'zini o'qituvchi yozuviga bog'lagan bo'lsa — o'sha o'qituvchi sifatida."""
+    if current_user.role == "Markaz rahbari" and getattr(current_user, "acts_teacher_id", None):
+        return teacher_proxy(current_user)
     if current_user.role != "O'qituvchi" or not current_user.teacher_id:
         raise HTTPException(status_code=403, detail="Faqat o'qituvchilar uchun!")
     return current_user
