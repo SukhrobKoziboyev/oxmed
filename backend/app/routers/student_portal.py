@@ -213,19 +213,32 @@ def _schedule(db: Session, st: models.Student) -> list:
     for link in db.query(models.StudentTeacher).filter(models.StudentTeacher.student_id == st.id).all():
         if link.group_label and not groups_lbl.get(link.teacher_id):
             groups_lbl[link.teacher_id] = link.group_label
+    from ..group_members import student_labels   # v13.57: bir o'quvchi — o'qituvchining bir nechta guruhida
     for tid, t in teachers.items():
-        lbl = groups_lbl.get(tid)
-        g = None
-        if lbl:
-            for gg in db.query(models.Group).filter(models.Group.teacher_id == tid).all():
-                if format_group_label(gg) == lbl:
-                    g = gg
-                    break
-        entries[tid] = {"teacher": t["name"], "subject": t["subject"], "group": lbl or None,
-                        "day_type": g.day_type if g else None, "days": DAY_NUMS.get(g.day_type, []) if g else [],
-                        "days_text": DAY_TXT.get(g.day_type, "") if g else "",
-                        "start": g.start_time if g else None, "end": g.end_time if g else None}
-    return sorted(entries.values(), key=lambda e: (e["subject"] or "", e["teacher"] or ""))
+        tt = db.query(models.Teacher).filter(models.Teacher.id == tid).first()
+        labs = []
+        if tt and tt.subject:
+            try:
+                labs = student_labels(db, tt).get(st.id, [])
+            except Exception:  # noqa: BLE001
+                labs = []
+        if not labs and groups_lbl.get(tid):
+            labs = [groups_lbl[tid]]
+        gs = {format_group_label(gg): gg for gg in db.query(models.Group).filter(models.Group.teacher_id == tid).all()}
+        made = False
+        for lbl in labs:
+            g = gs.get(lbl)
+            if g is not None and g.archived_at is not None:
+                continue   # tugagan (arxivdagi) guruh jadvalda ko'rinmaydi
+            entries[(tid, lbl)] = {"teacher": t["name"], "subject": t["subject"], "group": lbl,
+                                   "day_type": g.day_type if g else None, "days": DAY_NUMS.get(g.day_type, []) if g else [],
+                                   "days_text": DAY_TXT.get(g.day_type, "") if g else "",
+                                   "start": g.start_time if g else None, "end": g.end_time if g else None}
+            made = True
+        if not made:
+            entries[(tid, None)] = {"teacher": t["name"], "subject": t["subject"], "group": None, "day_type": None, "days": [],
+                                    "days_text": "", "start": None, "end": None}
+    return sorted(entries.values(), key=lambda e: (e["subject"] or "", e["teacher"] or "", e["start"] or ""))
 
 
 def _today_lessons(sched: list) -> list:

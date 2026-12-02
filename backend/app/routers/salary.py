@@ -65,8 +65,20 @@ def payouts_list(
     return out
 
 
+def _ym_month(ym):
+    """v13.62: 'YYYY-MM' -> (oy nomi, yil). Bo'sh bo'lsa — joriy oy (Toshkent)."""
+    import re as _re
+    if ym:
+        if not _re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym):
+            raise HTTPException(status_code=400, detail="Oy noto'g'ri")
+        return UZ_MONTHS[int(ym[5:7]) - 1], int(ym[:4])
+    n = now_uz()
+    return current_uz_month_name(), n.year
+
+
 @router.get("/overview", response_model=List[schemas.TeacherSalaryOut])
 def salary_overview(
+    ym: str = None,
     current_user: models.User = Depends(auth.require_staff),
     db: Session = Depends(get_db),
 ):
@@ -76,7 +88,7 @@ def salary_overview(
         .filter(models.Teacher.is_staff.is_(False))  # v8.4: xodimlar alohida bo'limda
         .all()
     )
-    current_month = current_uz_month_name()
+    current_month, sel_year = _ym_month(ym)   # v13.62: tepada tanlangan oy bo'yicha
     result = []
 
     for t in teachers:
@@ -90,7 +102,7 @@ def salary_overview(
         entries = my_students(db, t)
         paid_n = 0
         for st, source, _g in entries:
-            if any(p.month == current_month and (p.year is None or p.year == now_uz().year) for p, _share in teacher_payments(db, t, st, source)):
+            if any(p.month == current_month and (p.year is None or p.year == sel_year) for p, _share in teacher_payments(db, t, st, source)):
                 paid_n += 1
 
         result.append(schemas.TeacherSalaryOut(
@@ -153,6 +165,7 @@ def salary_months(
 @router.get("/teacher/{teacher_id}/students")
 def teacher_students_list(
     teacher_id: int,
+    ym: str = None,
     current_user: models.User = Depends(auth.require_staff),
     db: Session = Depends(get_db),
 ):
@@ -161,11 +174,11 @@ def teacher_students_list(
     t = db.query(models.Teacher).filter(models.Teacher.id == teacher_id, models.Teacher.is_staff.is_(False)).first()
     if not t:
         raise HTTPException(status_code=404, detail="O'qituvchi topilmadi!")
-    current_month = current_uz_month_name()
+    current_month, sel_year = _ym_month(ym)   # v13.62
     who_cache, out = {}, []
     for st, source, group in my_students(db, t):
         pays = teacher_payments(db, t, st, source)
-        cur = [(p, sh) for p, sh in pays if p.month == current_month and (p.year is None or p.year == now_uz().year)]
+        cur = [(p, sh) for p, sh in pays if p.month == current_month and (p.year is None or p.year == sel_year)]
         if st.added_by not in who_cache:
             who_cache[st.added_by] = who_label(db, st.added_by)
         out.append({
@@ -178,7 +191,7 @@ def teacher_students_list(
         })
     out.sort(key=lambda r: ((r["last_name"] or "").lower(), (r["first_name"] or "").lower()))
     return {"teacher": {"id": t.id, "name": t.name, "subject": t.subject.name if t.subject else ""},
-            "month": current_month, "students": out}
+            "month": current_month, "year": sel_year, "students": out}
 
 
 @router.get("/teacher/{teacher_id}", response_model=schemas.TeacherSalaryDetailOut)

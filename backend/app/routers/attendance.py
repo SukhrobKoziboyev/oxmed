@@ -45,7 +45,8 @@ def _is_staff(user: models.User) -> bool:
 
 
 def _visible_groups(db: Session, user: models.User) -> List[models.Group]:
-    q = db.query(models.Group).join(models.Teacher, models.Teacher.id == models.Group.teacher_id).filter(models.Teacher.is_staff.is_(False))
+    q = (db.query(models.Group).join(models.Teacher, models.Teacher.id == models.Group.teacher_id)
+         .filter(models.Teacher.is_staff.is_(False), models.Group.archived_at.is_(None)))   # v13.57: arxivdagi guruhlar yo'q
     if _is_staff(user):
         return q.order_by(models.Group.start_time).all()
     if user.role == "O'qituvchi" and user.teacher_id:
@@ -66,8 +67,8 @@ def group_students(db: Session, g: models.Group) -> List[models.Student]:
     t = db.query(models.Teacher).filter(models.Teacher.id == g.teacher_id).first()
     if not t:
         return []
-    label = format_group_label(g)
-    out = [st for st, _src, gl in my_students(db, t) if gl == label]
+    from ..group_members import group_members   # v13.57: bir o'quvchi — bir nechta guruh
+    out = group_members(db, t, format_group_label(g))
     out.sort(key=lambda s: (s.last_name or "", s.first_name or ""))
     return out
 
@@ -88,7 +89,7 @@ def _can_edit(user: models.User, date: str) -> bool:
 def _edit_denied(user: models.User) -> str:
     if _is_staff(user):
         return f"{STAFF_EDIT_DAYS} kundan eski yo'qlamani kiritib yoki o'zgartirib bo'lmaydi!"
-    return "O'tgan kunlar yo'qlamasini faqat admin yoki rahbar o'zgartira oladi!"
+    return "Yo'qlamani faqat dars kuni (bugun) kiritish yoki tuzatish mumkin!"
 
 
 def _who(db: Session, username: Optional[str]) -> str:

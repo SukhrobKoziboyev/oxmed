@@ -18,6 +18,7 @@ from ..utils import current_uz_month_name, format_group_label, now_timestamp_ms,
 from ..student_links import find_duplicates
 from .. import ledger
 from ..audit import note as audit_note
+from .. import group_members as GM
 
 router = APIRouter(prefix="/api/teacher", tags=["teacher-self"])
 
@@ -98,6 +99,7 @@ def teacher_dashboard(
     #        + rahbar/admin to'lovidan unga ulush ajratilgan o'quvchilar. To'lov holati — faqat SHU
     #        o'qituvchiga tegishli to'lovlar (ulush ajratilgani) bo'yicha.
     entries = my_students(db, teacher)
+    labs_by = GM.student_labels(db, teacher, entries)   # v13.57: bir o'quvchi — bir nechta guruh
     students_out = []
     paid_count = 0
     for st, source, glabel in entries:
@@ -120,7 +122,7 @@ def teacher_dashboard(
             payments=[{"month": p.month, "share": int(share or 0),
                        "date_str": schemas.PaymentOut.from_orm(p).date_str or ""}
                       for p, share in sorted(pays, key=lambda x: x[0].timestamp or 0, reverse=True)],
-            source=source, class_name=st.class_name, phone2=st.phone2,
+            source=source, class_name=st.class_name, phone2=st.phone2, groups=labs_by.get(st.id, []),
         ))
     students = entries
 
@@ -229,7 +231,8 @@ def _my_teacher(db: Session, user: models.User) -> models.Teacher:
 
 
 def _group_out(g: models.Group) -> dict:
-    return {"id": g.id, "day_type": g.day_type, "start_time": g.start_time, "end_time": g.end_time, "label": format_group_label(g)}
+    return {"id": g.id, "day_type": g.day_type, "start_time": g.start_time, "end_time": g.end_time, "label": format_group_label(g),
+            "archived": g.archived_at is not None, "archived_at": int(g.archived_at) if g.archived_at else None}
 
 
 class MyGroupIn(BaseModel):
@@ -241,10 +244,11 @@ class MyGroupIn(BaseModel):
 @router.get("/groups")
 def my_groups(current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
     t = _my_teacher(db, current_user)
-    groups = db.query(models.Group).filter(models.Group.teacher_id == t.id).order_by(models.Group.start_time).all()
+    groups = GM.teacher_groups(db, t, archived=False)   # v13.57: arxivdagilar — /groups/archived
     counts = {}
-    for st, src, gl in my_students(db, t):
-        counts[gl] = counts.get(gl, 0) + 1
+    for labs in GM.student_labels(db, t).values():
+        for lb in labs:
+            counts[lb] = counts.get(lb, 0) + 1
     return [{**_group_out(g), "students": counts.get(format_group_label(g), 0)} for g in groups]
 
 
@@ -252,9 +256,11 @@ def my_groups(current_user: models.User = Depends(auth.require_teacher), db: Ses
 def add_my_group(data: MyGroupIn, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
     t = _my_teacher(db, current_user)
     a, b = _validate_group(data)
-    if db.query(models.Group).filter(models.Group.teacher_id == t.id, models.Group.day_type == data.day_type,
-                                     models.Group.start_time == a, models.Group.end_time == b).first():
-        raise HTTPException(status_code=400, detail="Bunday guruh allaqachon bor!")
+    same = db.query(models.Group).filter(models.Group.teacher_id == t.id, models.Group.day_type == data.day_type,
+                                         models.Group.start_time == a, models.Group.end_time == b).first()
+    if same:
+        raise HTTPException(status_code=400, detail=("Bunday guruh arxivda bor — Profil → Arxiv'dan qaytaring" if same.archived_at
+                                                     else "Bunday guruh allaqachon bor!"))
     g = models.Group(teacher_id=t.id, day_type=data.day_type, start_time=a, end_time=b)
     db.add(g)
     db.commit()
@@ -275,10 +281,12 @@ def _validate_group(data: "MyGroupIn"):
     return a, b
 
 
-def _my_group(db: Session, t: models.Teacher, gid: int) -> models.Group:
+def _my_group(db: Session, t: models.Teacher, gid: int, active: bool = True) -> models.Group:
     g = db.query(models.Group).filter(models.Group.id == gid, models.Group.teacher_id == t.id).first()
     if not g:
         raise HTTPException(status_code=404, detail="Guruh topilmadi!")
+    if active and g.archived_at is not None:
+        raise HTTPException(status_code=400, detail="Bu guruh arxivda. Avval arxivdan qaytaring.")
     return g
 
 
@@ -314,7 +322,7 @@ def edit_my_group(gid: int, data: MyGroupIn, current_user: models.User = Depends
     a, b = _validate_group(data)
     if db.query(models.Group).filter(models.Group.teacher_id == t.id, models.Group.id != g.id, models.Group.day_type == data.day_type,
                                      models.Group.start_time == a, models.Group.end_time == b).first():
-        raise HTTPException(status_code=400, detail="Bunday guruh allaqachon bor!")
+        raise HTTPException(status_code=400, detail="Bunday guruh allaqachon bor (yoki arxivda)!")
     old = format_group_label(g)
     g.day_type, g.start_time, g.end_time = data.day_type, a, b
     new = format_group_label(g)
@@ -324,13 +332,25 @@ def edit_my_group(gid: int, data: MyGroupIn, current_user: models.User = Depends
     return {**_group_out(g), "students": n}
 
 
+def _drain(db: Session, t: models.Teacher, g: models.Group) -> int:
+    """v13.57: guruhdagi hamma o'quvchini SHU guruhdan chiqarish (boshqa guruhlarida qoladi)."""
+    label = format_group_label(g)
+    labs = GM.student_labels(db, t)
+    n = 0
+    for st, src, gl in my_students(db, t):
+        if label in labs.get(st.id, []):
+            if GM.remove_from_group(db, t, st, src, g):
+                n += 1
+    return n
+
+
 @router.post("/groups/{gid}/clear")
 def clear_my_group(gid: int, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
     """v13.35: guruhni tozalash — hamma o'quvchilari "Guruhsiz"ga o'tadi (bazadan o'chmaydi)."""
     t = _my_teacher(db, current_user)
     g = _my_group(db, t, gid)
     label = format_group_label(g)
-    n = _relabel(db, t, label, None)
+    n = _drain(db, t, g)
     db.commit()
     audit_note(f"Guruhni tozaladi: {label} — {n} ta o'quvchi guruhsizga o'tdi", cat="stu", entity="group", entity_id=g.id)
     return {"ok": True, "moved": n}
@@ -342,7 +362,7 @@ def delete_my_group(gid: int, current_user: models.User = Depends(auth.require_t
     t = _my_teacher(db, current_user)
     g = _my_group(db, t, gid)
     label = format_group_label(g)
-    n = _relabel(db, t, label, None)
+    n = _drain(db, t, g)
     audit_note(f"Guruhni o'chirdi: {label}" + (f" ({n} ta o'quvchi guruhsizga o'tdi)" if n else ""), cat="stu", entity="group", entity_id=g.id)
     db.delete(g)
     db.commit()
@@ -352,28 +372,68 @@ def delete_my_group(gid: int, current_user: models.User = Depends(auth.require_t
 class MoveIn(BaseModel):
     student_ids: list[int] = Field(default_factory=list)
     group_id: Optional[int] = None   # None — guruhsiz (guruhdan chiqarish)
+    from_group_id: Optional[int] = None   # v13.57: qaysi guruhdan (None — guruhsizlardan / eski ilova: asosiy guruhdan)
 
 
 @router.post("/students/move")
 def move_my_students(data: MoveIn, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
     """v13.35: tanlangan o'quvchilarni boshqa guruhga o'tkazish (eski guruhida qolmaydi) yoki guruhdan chiqarish."""
     t = _my_teacher(db, current_user)
-    label = format_group_label(_my_group(db, t, data.group_id)) if data.group_id else None
+    to_g = _my_group(db, t, data.group_id) if data.group_id else None
+    label = format_group_label(to_g) if to_g else None
+    from_g = _my_group(db, t, data.from_group_id, active=False) if data.from_group_id else None
     want = set(data.student_ids or [])
     if not want:
         raise HTTPException(status_code=400, detail="O'quvchi tanlanmagan")
     names = []
     for st, src, gl in my_students(db, t):
         if st.id in want:
-            if gl != label:
-                _set_student_group(db, t, st, src, label, current_user.username)
+            # v13.57: faqat KO'RSATILGAN guruhdan chiqadi, boshqa guruhlarida qoladi
+            fg = from_g
+            if fg is None and data.from_group_id is None and gl:
+                fg = next((x for x in GM.teacher_groups(db, t) if format_group_label(x) == gl), None) if not data.group_id else None
+            if fg is not None and (to_g is None or fg.id != to_g.id):
+                GM.remove_from_group(db, t, st, src, fg)
+                src = "link" if src == "pay" and db.query(models.StudentTeacher).filter(
+                    models.StudentTeacher.student_id == st.id, models.StudentTeacher.teacher_id == t.id).first() else src
+            if to_g is not None:
+                GM.add_to_group(db, t, st, src, to_g, current_user.username)
             names.append(f"{st.last_name} {st.first_name}")
     if len(names) != len(want):
         raise HTTPException(status_code=400, detail="Ba'zi o'quvchilar sizning ro'yxatingizda emas")
     db.commit()
-    audit_note((f"{len(names)} ta o'quvchini \"{label}\" guruhiga o'tkazdi" if label else f"{len(names)} ta o'quvchini guruhdan chiqardi (guruhsiz)")
+    audit_note((f"{len(names)} ta o'quvchini \"{label}\" guruhiga o'tkazdi" if label else f"{len(names)} ta o'quvchini \"{format_group_label(from_g) if from_g else 'guruh'}\" guruhidan chiqardi")
                + ": " + ", ".join(names[:8]) + (" ..." if len(names) > 8 else ""), cat="stu", entity="group", entity_id=data.group_id)
     return {"ok": True, "moved": len(names), "group_label": label}
+
+
+class AddToGroupIn(BaseModel):
+    student_ids: list[int] = Field(default_factory=list)
+    group_id: int
+
+
+@router.post("/students/add-to-group")
+def add_students_to_group(data: AddToGroupIn, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    """v13.57: o'quvchini YANA BIR guruhga qo'shish — avvalgi guruhlarida qoladi (bir o'quvchi bir nechta guruhda)."""
+    t = _my_teacher(db, current_user)
+    g = _my_group(db, t, data.group_id)
+    want = set(data.student_ids or [])
+    if not want:
+        raise HTTPException(status_code=400, detail="O'quvchi tanlanmagan")
+    added, already = [], []
+    seen = 0
+    for st, src, gl in my_students(db, t):
+        if st.id in want:
+            seen += 1
+            nm = f"{st.last_name} {st.first_name}"
+            (added if GM.add_to_group(db, t, st, src, g, current_user.username) else already).append(nm)
+    if seen != len(want):
+        raise HTTPException(status_code=400, detail="Ba'zi o'quvchilar sizning ro'yxatingizda emas")
+    db.commit()
+    if added:
+        audit_note(f"{len(added)} ta o'quvchini \"{format_group_label(g)}\" guruhiga ham qo'shdi: " + ", ".join(added[:8]) + (" ..." if len(added) > 8 else ""),
+                   cat="stu", entity="group", entity_id=g.id)
+    return {"ok": True, "added": added, "already": already}
 
 
 class RemoveIn(BaseModel):
@@ -397,12 +457,14 @@ def remove_my_students(data: RemoveIn, current_user: models.User = Depends(auth.
             .filter(models.PaymentAllocation.teacher_id == t.id, models.Payment.student_id == st.id).first() is not None
         if has_share:
             _set_student_group(db, t, st, src, None, "")
+            GM.drop_all(db, t, st)   # v13.57
             kept.append(nm)
             continue
         if src == "link":
             db.query(models.StudentTeacher).filter(models.StudentTeacher.student_id == st.id, models.StudentTeacher.teacher_id == t.id).delete()
         elif src == "own":
             st.teacher_name = st.subject_name = st.group_label = None
+        GM.drop_all(db, t, st)   # v13.57
         removed.append(nm)
     db.commit()
     if removed:
@@ -433,6 +495,8 @@ def add_my_student(data: MyStudentIn, current_user: models.User = Depends(auth.r
         group = db.query(models.Group).filter(models.Group.id == data.group_id, models.Group.teacher_id == t.id).first()
         if not group:
             raise HTTPException(status_code=400, detail="Guruh topilmadi!")
+        if group.archived_at is not None:
+            raise HTTPException(status_code=400, detail="Bu guruh arxivda.")
     glabel = format_group_label(group) if group else None
     mine = {st.id for st, _, _ in my_students(db, t)}
 
@@ -442,7 +506,18 @@ def add_my_student(data: MyStudentIn, current_user: models.User = Depends(auth.r
         if not st:
             raise HTTPException(status_code=404, detail="O'quvchi topilmadi!")
         if st.id in mine:
-            raise HTTPException(status_code=400, detail="Bu o'quvchi allaqachon sizning ro'yxatingizda!")
+            # v13.57: o'quvchi sizda bor — boshqa guruhingizga ham qo'shiladi (avvalgi guruhida qoladi)
+            if not group:
+                raise HTTPException(status_code=400, detail="Bu o'quvchi allaqachon sizning ro'yxatingizda! Qaysi guruhga qo'shishni tanlang.")
+            if group.archived_at is not None:
+                raise HTTPException(status_code=400, detail="Bu guruh arxivda.")
+            src = next((sr for s2, sr, _g in my_students(db, t) if s2.id == st.id), "link")
+            if not GM.add_to_group(db, t, st, src, group, current_user.username):
+                raise HTTPException(status_code=400, detail="Bu o'quvchi allaqachon shu guruhda!")
+            db.commit()
+            audit_note(f"O'quvchini yana bir guruhiga qo'shdi: {st.last_name} {st.first_name} ({glabel})", cat="stu", entity="student", entity_id=st.id)
+            return {"id": st.id, "first_name": st.first_name, "last_name": st.last_name, "phone": st.phone, "group_label": glabel,
+                    "linked": True, "added_group": True}
         if st.archived_at is not None:
             raise HTTPException(status_code=400, detail="Bu o'quvchi arxivda (markazdan ketgan). Admin yoki rahbar arxivdan qaytarsin.")
         db.add(models.StudentTeacher(student_id=st.id, teacher_id=t.id, group_label=glabel,
@@ -506,7 +581,9 @@ def search_students(q: str = "", current_user: models.User = Depends(auth.requir
     words = [canon(w) for w in (q or "").split() if canon(w)]
     if not words or sum(len(w) for w in words) < 2:
         return {"items": []}
-    mine = {st.id for st, _, _ in my_students(db, t)}
+    ents = my_students(db, t)
+    mine = {st.id for st, _, _ in ents}
+    labs = GM.student_labels(db, t, ents)
     out = []
     for st in db.query(models.Student).filter(models.Student.archived_at.is_(None)).all():
         toks = [canon(st.first_name), canon(st.last_name)]
@@ -519,6 +596,57 @@ def search_students(q: str = "", current_user: models.User = Depends(auth.requir
                 "where": (f"maktab, {st.class_name}" if st.type == "school" else
                           ("repetitor" + (f" • {st.subject_name} — {st.teacher_name}" if st.teacher_name else ""))),
                 "in_my_list": st.id in mine,
+                "my_groups": labs.get(st.id, []),   # v13.57: sizdagi guruhlari
             }))
     out.sort(key=lambda x: (-x[0], x[1]["name"].lower()))
     return {"items": [o for _, o in out[:15]], "total": len(out)}
+
+
+# =====================================================================
+# v13.57: GURUH ARXIVI — tugagan guruh arxivga solinadi. HECH NARSA O'CHMAYDI: o'quvchilar guruhda qoladi,
+# testlar va yo'qlama tarixi saqlanadi. Faol ro'yxatlarda ko'rinmaydi; Profil → Arxiv'da (va rahbarda) turadi.
+# =====================================================================
+def archived_groups_out(db: Session, t: models.Teacher) -> list:
+    from ..student_links import who_label
+    ents = my_students(db, t)
+    labs = GM.student_labels(db, t, ents)
+    out = []
+    for g in GM.teacher_groups(db, t, archived=True):
+        lb = format_group_label(g)
+        studs = sorted([st for st, _s, _g in ents if lb in labs.get(st.id, [])], key=lambda s: (f"{s.last_name} {s.first_name}").lower())
+        tests = db.query(models.TeacherTest).filter(models.TeacherTest.group_id == g.id).count()
+        out.append({**_group_out(g), "archived_by": who_label(db, g.archived_by) if g.archived_by else "",
+                    "tests": tests, "students": [{"id": s.id, "name": f"{s.last_name} {s.first_name}", "phone": s.phone,
+                                                  "class_name": s.class_name} for s in studs]})
+    out.sort(key=lambda x: -(x["archived_at"] or 0))
+    return out
+
+
+@router.get("/groups/archived")
+def my_archived_groups(current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    return {"groups": archived_groups_out(db, _my_teacher(db, current_user))}
+
+
+@router.post("/groups/{gid}/archive")
+def archive_my_group(gid: int, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    t = _my_teacher(db, current_user)
+    g = _my_group(db, t, gid)
+    g.archived_at = now_timestamp_ms()
+    g.archived_by = current_user.username
+    n = len(GM.group_members(db, t, format_group_label(g)))
+    db.commit()
+    audit_note(f"Guruhni arxivga soldi (tugadi): {format_group_label(g)} — {n} ta o'quvchi bilan", cat="stu", entity="group", entity_id=g.id)
+    return {"ok": True, **_group_out(g)}
+
+
+@router.post("/groups/{gid}/restore")
+def restore_my_group(gid: int, current_user: models.User = Depends(auth.require_teacher), db: Session = Depends(get_db)):
+    t = _my_teacher(db, current_user)
+    g = _my_group(db, t, gid, active=False)
+    if g.archived_at is None:
+        raise HTTPException(status_code=400, detail="Bu guruh arxivda emas")
+    g.archived_at = None
+    g.archived_by = None
+    db.commit()
+    audit_note(f"Guruhni arxivdan qaytardi: {format_group_label(g)}", cat="stu", entity="group", entity_id=g.id)
+    return {"ok": True, **_group_out(g)}

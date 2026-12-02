@@ -163,7 +163,7 @@ def _dev_user() -> "models.User":
 # (to'lovlar, o'quvchilar ro'yxati, o'qituvchilar, sozlamalar ... hech biri ochilmaydi).
 ROLE_STUDENT = "O'quvchi"
 STUDENT_ALLOWED = ("/api/student/", "/api/auth/my-credentials", "/api/auth/change-my-credentials",
-                   "/api/push/", "/api/weather", "/api/webauthn/", "/api/health")
+                   "/api/push/", "/api/webauthn/", "/api/health")
 
 
 def get_current_user(

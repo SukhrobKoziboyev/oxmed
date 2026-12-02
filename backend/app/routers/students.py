@@ -65,15 +65,27 @@ def list_students(
                      .join(models.PaymentAllocation, models.PaymentAllocation.payment_id == models.Payment.id)
                      .filter(models.Payment.student_id.isnot(None), models.PaymentAllocation.teacher_id.isnot(None)).distinct().all()):
         tmap.setdefault(sid, []).append((tid, None, "pay"))
+    # v13.57: qo'shimcha guruhlar (bir o'quvchi bitta o'qituvchining bir nechta guruhida)
+    xg = {}
+    for e, g in (db.query(models.StudentGroupExtra, models.Group).join(models.Group, models.Group.id == models.StudentGroupExtra.group_id)
+                 .filter(models.Group.archived_at.is_(None)).all()):
+        xg.setdefault((e.student_id, e.teacher_id), []).append(format_group_label(g))
+    from ..student_links import who_label
+    wl = {}   # v13.60: kim qo'shgan (har login bir marta so'raladi)
     out = []
     for s in students:
         o = _student_to_out(s)
+        if s.added_by not in wl:
+            wl[s.added_by] = who_label(db, s.added_by) if s.added_by else ""
+        o.added_by_name = wl[s.added_by]
         res, seen = [], set()
         for tid, gl, src in tmap.get(s.id, []):
             if tid in teachers and tid not in seen:
                 seen.add(tid)
                 t = teachers[tid]
-                res.append({"id": tid, "name": t.name, "subject": t.subject.name if t.subject else "", "group": gl, "source": src})
+                gs = ([gl] if gl else []) + [x for x in xg.get((s.id, tid), []) if x != gl]
+                res.append({"id": tid, "name": t.name, "subject": t.subject.name if t.subject else "", "group": gl or (gs[0] if gs else None),
+                            "groups": gs, "source": src})
         o.teachers = res
         out.append(o)
     return out
@@ -481,6 +493,14 @@ def merge_student(
     if not dst.phone2 and phone9(src.phone) and phone9(src.phone) != phone9(dst.phone):
         dst.phone2 = src.phone
     db.query(models.SmsLog).filter(models.SmsLog.student_id == src.id).update({"student_id": dst.id}, synchronize_session=False)
+    # v13.57: qo'shimcha guruhlar
+    got_g = {e.group_id for e in db.query(models.StudentGroupExtra).filter(models.StudentGroupExtra.student_id == dst.id).all()}
+    for e in db.query(models.StudentGroupExtra).filter(models.StudentGroupExtra.student_id == src.id).all():
+        if e.group_id in got_g:
+            db.delete(e)
+        else:
+            e.student_id = dst.id
+            got_g.add(e.group_id)
     # v13.56: kabinet logini, test natijalari, maktab yo'qlamasi ham qoladiganiga o'tadi (bir xil kun/test bo'lsa — qoladiganiniki)
     if not db.query(models.User).filter(models.User.role == auth.ROLE_STUDENT, models.User.student_id == dst.id).first():
         db.query(models.User).filter(models.User.role == auth.ROLE_STUDENT, models.User.student_id == src.id).update(

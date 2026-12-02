@@ -47,13 +47,8 @@ def _group_label(db: Session, t: models.Teacher, group_id):
 
 def _group_students(db: Session, t: models.Teacher, label):
     """Guruhdagi o'quvchilar (label None — guruhsizlar; guruhi o'chirilgan yorliqli o'quvchilar ham guruhsiz)."""
-    labels = {format_group_label(g) for g in db.query(models.Group).filter(models.Group.teacher_id == t.id).all()}
-    out = []
-    for st, src, gl in my_students(db, t):
-        if (label is None and (not gl or gl not in labels)) or (label is not None and gl == label):
-            out.append(st)
-    out.sort(key=lambda s: (f"{s.last_name} {s.first_name}").lower())
-    return out
+    from ..group_members import group_members   # v13.57: bir o'quvchi — bir nechta guruh
+    return group_members(db, t, label)
 
 
 def _test_out(tt: models.TeacherTest, rows=None, full=False):

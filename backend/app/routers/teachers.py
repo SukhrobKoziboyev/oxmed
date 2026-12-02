@@ -27,8 +27,9 @@ def _teacher_to_out(teacher: models.Teacher, db: Session) -> schemas.TeacherOut:
                 end_time=g.end_time,
                 label=format_group_label(g),
             )
-            for g in teacher.groups
+            for g in teacher.groups if g.archived_at is None   # v13.57: arxivdagi guruhlar alohida
         ],
+        archived_groups=sum(1 for g in teacher.groups if g.archived_at is not None),
         percent_override=teacher.percent_override,
         has_login=login_user is not None,
         login_username=login_user.username if login_user else None,
@@ -109,6 +110,16 @@ def set_access(teacher_id: int, data: AccessIn, current_user: models.User = Depe
     ledger.ensure_staff_accruals(db, t)
     db.refresh(t)
     return _access_out(db, t)
+
+
+@router.get("/teachers/{teacher_id}/archived-groups")
+def teacher_archived_groups(teacher_id: int, current_user: models.User = Depends(auth.require_staff), db: Session = Depends(get_db)):
+    """v13.57: o'qituvchining arxivdagi (tugagan) guruhlari — o'quvchilari bilan (faqat ko'rish)."""
+    from .teacher_self import archived_groups_out
+    t = db.query(models.Teacher).filter(models.Teacher.id == teacher_id, models.Teacher.is_staff.is_(False)).first()
+    if not t or not t.subject:
+        raise HTTPException(status_code=404, detail="O'qituvchi topilmadi!")
+    return {"teacher": {"id": t.id, "name": t.name, "subject": t.subject.name}, "groups": archived_groups_out(db, t)}
 
 
 @router.get("/teachers", response_model=list[schemas.TeacherOut])

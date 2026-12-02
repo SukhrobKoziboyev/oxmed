@@ -142,8 +142,25 @@ class Group(Base):
     day_type = Column(String(16), nullable=False)
     start_time = Column(String(8), nullable=False)  # "08:00"
     end_time = Column(String(8), nullable=False)    # "10:00"
+    # v13.57: tugagan guruh — ARXIV (hech narsa o'chmaydi: o'quvchilar ham, testlar ham guruhda qoladi)
+    archived_at = Column(BigInteger, nullable=True)
+    archived_by = Column(String(64), nullable=True)
 
     teacher = relationship("Teacher", back_populates="groups")
+
+
+class StudentGroupExtra(Base):
+    """v13.57: BIR O'QUVCHI — BITTA O'QITUVCHINING BIR NECHTA GURUHIDA. Asosiy guruh avvalgidek
+    (students.group_label / student_teachers.group_label), qo'shimcha guruhlar — shu jadvalda.
+    Hisob-kitobga (to'lov, ulush, kassa, balans) HECH QANDAY aloqasi yo'q."""
+    __tablename__ = "student_group_extras"
+    __table_args__ = (UniqueConstraint("student_id", "group_id", name="uq_student_group_extra"),)
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True)
+    group_id = Column(Integer, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
+    added_by = Column(String(64), nullable=True)
+    added_at = Column(BigInteger, nullable=True)
 
 
 class Student(Base):
