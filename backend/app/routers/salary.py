@@ -17,6 +17,7 @@ from .. import models, schemas, auth
 from ..database import get_db
 from ..utils import now_uz_datestring, now_timestamp_ms, current_uz_month_name, ts_to_uz_datestring, UZ_MONTHS, now_uz
 from .. import ledger
+from ..audit import note as audit_note, money as _m
 from .teacher_self import my_students, teacher_payments
 
 router = APIRouter(prefix="/api/salary", tags=["salary"])
@@ -64,8 +65,20 @@ def payouts_list(
     return out
 
 
+def _ym_month(ym):
+    """v13.62: 'YYYY-MM' -> (oy nomi, yil). Bo'sh bo'lsa — joriy oy (Toshkent)."""
+    import re as _re
+    if ym:
+        if not _re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym):
+            raise HTTPException(status_code=400, detail="Oy noto'g'ri")
+        return UZ_MONTHS[int(ym[5:7]) - 1], int(ym[:4])
+    n = now_uz()
+    return current_uz_month_name(), n.year
+
+
 @router.get("/overview", response_model=List[schemas.TeacherSalaryOut])
 def salary_overview(
+    ym: str = None,
     current_user: models.User = Depends(auth.require_staff),
     db: Session = Depends(get_db),
 ):
@@ -75,7 +88,7 @@ def salary_overview(
         .filter(models.Teacher.is_staff.is_(False))  # v8.4: xodimlar alohida bo'limda
         .all()
     )
-    current_month = current_uz_month_name()
+    current_month, sel_year = _ym_month(ym)   # v13.62: tepada tanlangan oy bo'yicha
     result = []
 
     for t in teachers:
@@ -89,7 +102,7 @@ def salary_overview(
         entries = my_students(db, t)
         paid_n = 0
         for st, source, _g in entries:
-            if any(p.month == current_month and (p.year is None or p.year == now_uz().year) for p, _share in teacher_payments(db, t, st, source)):
+            if any(p.month == current_month and (p.year is None or p.year == sel_year) for p, _share in teacher_payments(db, t, st, source)):
                 paid_n += 1
 
         result.append(schemas.TeacherSalaryOut(
@@ -113,10 +126,46 @@ def salary_overview(
     return result
 
 
+# v13.48: OY BO'YICHA — tanlangan oy uchun har bir o'qituvchi/xodim qancha olishi kerak (faqat o'qish)
+@router.get("/months")
+def salary_months(
+    ym: str = None,
+    current_user: models.User = Depends(auth.require_staff),
+    db: Session = Depends(get_db),
+):
+    import re as _re
+    now = now_uz()
+    cur = f"{now.year:04d}-{now.month:02d}"
+    if ym and not _re.match(r"^\d{4}-(0[1-9]|1[0-2])$", ym):
+        raise HTTPException(status_code=400, detail="Oy noto'g'ri")
+    ym = ym or cur
+    for t in db.query(models.Teacher).all():
+        ledger.ensure_staff_accruals(db, t)
+    data = ledger.month_breakdown(db)
+    months = {cur}
+    sy = now.year if now.month >= 9 else now.year - 1          # joriy o'quv yili: Sentabr–Avgust
+    months.update(ledger._periods(f"{sy:04d}-09", f"{sy + 1:04d}-08"))
+    for per in data.values():
+        months.update(k for k, v in per.items() if any(v.values()))
+    teachers = {}
+    for tid, per in data.items():
+        c = per.get(ym) or {"shares": 0, "salary": 0, "given": 0, "returned": 0}
+        before = sum(v["shares"] + v["salary"] - v["given"] + v["returned"] for k, v in per.items() if k < ym)
+        teachers[tid] = dict(c, earned=c["shares"] + c["salary"],
+                             balance=c["shares"] + c["salary"] - c["given"] + c["returned"],
+                             before=before)
+    return {
+        "ym": ym, "label": ledger.period_label(ym), "current": cur,
+        "months": [{"ym": m, "label": ledger.period_label(m)} for m in sorted(months, reverse=True)],
+        "teachers": teachers,
+    }
+
+
 # v12.3: "O'quvchilar / To'lagan / To'lamagan" ustiga bosilganda — ro'yxat (faqat o'qish, hisob-kitobga tegmaydi)
 @router.get("/teacher/{teacher_id}/students")
 def teacher_students_list(
     teacher_id: int,
+    ym: str = None,
     current_user: models.User = Depends(auth.require_staff),
     db: Session = Depends(get_db),
 ):
@@ -125,11 +174,11 @@ def teacher_students_list(
     t = db.query(models.Teacher).filter(models.Teacher.id == teacher_id, models.Teacher.is_staff.is_(False)).first()
     if not t:
         raise HTTPException(status_code=404, detail="O'qituvchi topilmadi!")
-    current_month = current_uz_month_name()
+    current_month, sel_year = _ym_month(ym)   # v13.62
     who_cache, out = {}, []
     for st, source, group in my_students(db, t):
         pays = teacher_payments(db, t, st, source)
-        cur = [(p, sh) for p, sh in pays if p.month == current_month and (p.year is None or p.year == now_uz().year)]
+        cur = [(p, sh) for p, sh in pays if p.month == current_month and (p.year is None or p.year == sel_year)]
         if st.added_by not in who_cache:
             who_cache[st.added_by] = who_label(db, st.added_by)
         out.append({
@@ -142,7 +191,7 @@ def teacher_students_list(
         })
     out.sort(key=lambda r: ((r["last_name"] or "").lower(), (r["first_name"] or "").lower()))
     return {"teacher": {"id": t.id, "name": t.name, "subject": t.subject.name if t.subject else ""},
-            "month": current_month, "students": out}
+            "month": current_month, "year": sel_year, "students": out}
 
 
 @router.get("/teacher/{teacher_id}", response_model=schemas.TeacherSalaryDetailOut)
@@ -242,6 +291,9 @@ def create_payout(
     db.add(payout)
     db.commit()
     db.refresh(payout)
+    _what = "Pul qaytardi (markazga)" if payload.kind == ledger.KIND_RETURN else ("Oylik berdi" if ptype == "oylik" else "Avans berdi" if ptype == "avans" else "Oylik / avans berdi")
+    audit_note(f"{_what}: {teacher.name} — {_m(payout.amount)} so'm" + (f" ({month} oyi uchun)" if month and payload.kind != ledger.KIND_RETURN else "")
+               + (f", izoh: {payout.note}" if getattr(payout, "note", None) else ""), cat="sal", entity="payout", entity_id=payout.id)
     out = schemas.PayoutOut.from_orm(payout)
     # v11.16: xodimga SMS — "... siz Noyabr oyi uchun 500 000 so'm avans oldingiz"
     if ptype:
@@ -266,6 +318,8 @@ def delete_payout(
     payout = db.query(models.TeacherPayout).filter(models.TeacherPayout.id == payout_id).first()
     if not payout:
         raise HTTPException(status_code=404, detail="Yozuv topilmadi!")
+    audit_note(f"Oylik/avans yozuvini o'chirdi: {payout.teacher_name} — {_m(payout.amount)} so'm ({payout.date_str}) — summa kassaga qaytdi",
+               cat="sal", entity="payout", entity_id=payout.id)
     db.delete(payout)
     db.commit()
     return {"ok": True}

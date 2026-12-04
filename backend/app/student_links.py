@@ -25,6 +25,10 @@ def who_label(db: Session, username: str) -> str:
         return "Admin"
     if u and u.role == "Yo'qlamachi":
         return "Yo'qlamachi"
+    if u and u.role == "O'quvchi" and getattr(u, "student_id", None):   # v13.56
+        st = db.query(models.Student).filter(models.Student.id == u.student_id).first()
+        if st:
+            return f"{st.last_name} {st.first_name} (o'quvchi)"
     if u and u.teacher_id:
         t = db.query(models.Teacher).filter(models.Teacher.id == u.teacher_id).first()
         if t:

@@ -129,6 +129,70 @@ def teacher_totals(db: Session, teacher_id: int):
     return allocated, paid_out, returned, allocated - paid_out + returned
 
 
+def _ym_of_ts(ts) -> str:
+    import datetime
+    from .utils import UZ_TZ
+    d = datetime.datetime.fromtimestamp(int(ts) / 1000, UZ_TZ)
+    return f"{d.year:04d}-{d.month:02d}"
+
+
+def _ym_of_month(month, year, ts) -> str:
+    """Oy nomi (+ yil) → 'YYYY-MM'. Yil bo'lmasa — utils.auto_year (to'lovlar bilan bir xil qoida)."""
+    from .utils import auto_year
+    if month in UZ_MONTHS:
+        try:
+            y = int(year) if year else auto_year(month, ts)
+        except ValueError:
+            y = None
+        if y:
+            return f"{y:04d}-{UZ_MONTHS.index(month) + 1:02d}"
+    return _ym_of_ts(ts)
+
+
+def month_breakdown(db: Session, teacher_ids=None) -> dict:
+    """v13.48: OY BO'YICHA hisob — {teacher_id: {'YYYY-MM': {shares, salary, given, returned}}}.
+      shares  — o'quvchi to'lovlaridagi ulush, to'lov QAYSI OY UCHUN kiritilgan bo'lsa o'sha oyga;
+      salary  — hisoblangan oylik (salary_accruals.period);
+      given   — berilgan avans/oylik, "qaysi oy uchun" ko'rsatilgan oyga (bo'lmasa berilgan sanasi oyiga);
+      returned— qaytarilgan pul (ko'rsatilgan oy yoki sanasi oyiga).
+    Barcha oylar yig'indisi = teacher_totals() balansi (sinovda tekshiriladi) — faqat ko'rsatish, bazaga yozmaydi."""
+    out: dict = {}
+
+    def cell(tid, ym):
+        return out.setdefault(tid, {}).setdefault(ym, {"shares": 0, "salary": 0, "given": 0, "returned": 0})
+
+    q = db.query(models.PaymentAllocation.teacher_id, models.PaymentAllocation.amount,
+                 models.Payment.month, models.Payment.year, models.Payment.timestamp
+                 ).join(models.Payment, models.Payment.id == models.PaymentAllocation.payment_id
+                 ).filter(models.PaymentAllocation.teacher_id.isnot(None))
+    if teacher_ids is not None:
+        q = q.filter(models.PaymentAllocation.teacher_id.in_(teacher_ids))
+    for tid, amt, month, year, ts in q.all():
+        cell(tid, _ym_of_month(month, year, ts))["shares"] += int(amt or 0)
+
+    q = db.query(models.SalaryAccrual.teacher_id, models.SalaryAccrual.amount, models.SalaryAccrual.period,
+                 models.SalaryAccrual.timestamp).filter(models.SalaryAccrual.teacher_id.isnot(None))
+    if teacher_ids is not None:
+        q = q.filter(models.SalaryAccrual.teacher_id.in_(teacher_ids))
+    for tid, amt, per, ts in q.all():
+        ym = per if per and len(per) == 7 else _ym_of_ts(ts)
+        cell(tid, ym)["salary"] += int(amt or 0)
+
+    q = db.query(models.TeacherPayout.teacher_id, models.TeacherPayout.amount, models.TeacherPayout.kind,
+                 models.TeacherPayout.month, models.TeacherPayout.timestamp).filter(models.TeacherPayout.teacher_id.isnot(None))
+    if teacher_ids is not None:
+        q = q.filter(models.TeacherPayout.teacher_id.in_(teacher_ids))
+    for tid, amt, kind, month, ts in q.all():
+        # "Noyabr oyi uchun" — yil berilgan PAYTIGA nisbatan (to'lovlar qoidasi bilan bir xil)
+        ym = _ym_of_month(month, None, ts) if month in UZ_MONTHS else _ym_of_ts(ts)
+        c = cell(tid, ym)
+        if (kind or KIND_PAYOUT) == KIND_RETURN:
+            c["returned"] += int(amt or 0)
+        else:
+            c["given"] += int(amt or 0)
+    return out
+
+
 def net_cash_out(db: Session) -> int:
     """Markaz kassasidan o'qituvchilarga sof chiqqan pul (berilgan - qaytarilgan)."""
     paid_out = db.query(func.coalesce(func.sum(models.TeacherPayout.amount), 0)).filter(

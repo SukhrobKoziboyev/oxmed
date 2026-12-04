@@ -45,7 +45,8 @@ def _is_staff(user: models.User) -> bool:
 
 
 def _visible_groups(db: Session, user: models.User) -> List[models.Group]:
-    q = db.query(models.Group).join(models.Teacher, models.Teacher.id == models.Group.teacher_id).filter(models.Teacher.is_staff.is_(False))
+    q = (db.query(models.Group).join(models.Teacher, models.Teacher.id == models.Group.teacher_id)
+         .filter(models.Teacher.is_staff.is_(False), models.Group.archived_at.is_(None)))   # v13.57: arxivdagi guruhlar yo'q
     if _is_staff(user):
         return q.order_by(models.Group.start_time).all()
     if user.role == "O'qituvchi" and user.teacher_id:
@@ -66,8 +67,8 @@ def group_students(db: Session, g: models.Group) -> List[models.Student]:
     t = db.query(models.Teacher).filter(models.Teacher.id == g.teacher_id).first()
     if not t:
         return []
-    label = format_group_label(g)
-    out = [st for st, _src, gl in my_students(db, t) if gl == label]
+    from ..group_members import group_members   # v13.57: bir o'quvchi — bir nechta guruh
+    out = group_members(db, t, format_group_label(g))
     out.sort(key=lambda s: (s.last_name or "", s.first_name or ""))
     return out
 
@@ -88,7 +89,7 @@ def _can_edit(user: models.User, date: str) -> bool:
 def _edit_denied(user: models.User) -> str:
     if _is_staff(user):
         return f"{STAFF_EDIT_DAYS} kundan eski yo'qlamani kiritib yoki o'zgartirib bo'lmaydi!"
-    return "O'tgan kunlar yo'qlamasini faqat admin yoki rahbar o'zgartira oladi!"
+    return "Yo'qlamani faqat dars kuni (bugun) kiritish yoki tuzatish mumkin!"
 
 
 def _who(db: Session, username: Optional[str]) -> str:
@@ -99,10 +100,17 @@ def _who(db: Session, username: Optional[str]) -> str:
 
 
 # ------------------------------------------------------------------ guruhlar (kun bo'yicha)
+def _mine(user: models.User, mine: bool) -> models.User:
+    """v13.44: rahbar o'z o'qituvchi kabinetida — faqat O'ZINING guruhlari (mine=1)."""
+    if mine and user.role == "Markaz rahbari" and getattr(user, "acts_teacher_id", None):
+        return auth.teacher_proxy(user)
+    return user
+
+
 @router.get("/groups")
-def list_groups(date: Optional[str] = None, current_user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+def list_groups(date: Optional[str] = None, mine: bool = False, current_user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     date = _parse_date(date)
-    groups = _visible_groups(db, current_user)
+    groups = _visible_groups(db, _mine(current_user, mine))
     sessions = {s.group_id: s for s in db.query(models.AttendanceSession).filter(models.AttendanceSession.date == date).all()}
     out = []
     for g in groups:
@@ -256,9 +264,9 @@ def group_report(group_id: int, month: Optional[str] = None, current_user: model
 
 # ------------------------------------------------------------------ xavfli: ketma-ket 3 dars qoldirganlar
 @router.get("/risk")
-def risk_list(current_user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
+def risk_list(mine: bool = False, current_user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     out = []
-    for g in _visible_groups(db, current_user):
+    for g in _visible_groups(db, _mine(current_user, mine)):
         sessions = (db.query(models.AttendanceSession).filter(models.AttendanceSession.group_id == g.id)
                     .order_by(models.AttendanceSession.date.desc()).limit(10).all())
         if len(sessions) < 3:
@@ -326,9 +334,10 @@ def _teacher_info(db: Session, ids):
 
 
 @router.get("/stats")
-def stats(month: Optional[str] = None, teacher_id: Optional[int] = None, group_id: Optional[int] = None,
+def stats(month: Optional[str] = None, teacher_id: Optional[int] = None, group_id: Optional[int] = None, mine: bool = False,
           current_user: models.User = Depends(auth.get_current_user), db: Session = Depends(get_db)):
     month = month or _today()[:7]
+    current_user = _mine(current_user, mine)
     rows = _scoped_marks(db, current_user, month, teacher_id, group_id)
     tinfo = _teacher_info(db, {g.teacher_id for _, _, g in rows})
     per, sessions = {}, set()
@@ -367,8 +376,9 @@ def stats(month: Optional[str] = None, teacher_id: Optional[int] = None, group_i
 
 
 @router.get("/student-detail/{student_id}")
-def student_detail(student_id: int, month: Optional[str] = None, current_user: models.User = Depends(auth.get_current_user),
+def student_detail(student_id: int, month: Optional[str] = None, mine: bool = False, current_user: models.User = Depends(auth.get_current_user),
                    db: Session = Depends(get_db)):
+    current_user = _mine(current_user, mine)
     st = db.query(models.Student).filter(models.Student.id == student_id).first()
     if not st:
         raise HTTPException(status_code=404, detail="O'quvchi topilmadi!")

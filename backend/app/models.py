@@ -1,6 +1,6 @@
 import datetime
 from sqlalchemy import (
-    Column, Integer, String, Boolean, ForeignKey, DateTime, BigInteger, JSON, Text, UniqueConstraint
+    Column, Integer, String, Boolean, ForeignKey, DateTime, BigInteger, JSON, Text, UniqueConstraint, Float
 )
 from sqlalchemy.orm import relationship
 from .database import Base
@@ -21,6 +21,12 @@ class User(Base):
     # v12.8: rahbar xodimlar parolini ko'ra olishi uchun — server kaliti bilan shifrlangan nusxa (AES-GCM)
     password_enc = Column(Text, nullable=True)
     last_seen = Column(BigInteger, nullable=True)   # v13.0: chat — "onlayn" / "oxirgi marta"
+    audit_seen_id = Column(Integer, nullable=True)   # v13.15: rahbar oxirgi amallarni qaysigacha ko'rgan
+    # v13.44: rahbar o'zi ham dars beradi — o'qituvchi kabinetida qaysi o'qituvchi yozuvi sifatida ishlaydi (FK YO'Q:
+    # o'qituvchi o'chirilsa rahbar logini o'chib ketmasin; users.teacher_id CASCADE bo'lgani uchun u ishlatilmaydi)
+    acts_teacher_id = Column(Integer, nullable=True)
+    # v13.56: O'QUVCHI KABINETI — role == "O'quvchi" bo'lsa, qaysi o'quvchiga tegishli (o'quvchi o'chsa login ham o'chadi)
+    student_id = Column(Integer, ForeignKey("students.id", ondelete="CASCADE"), nullable=True, index=True)
     avatar_data = Column(Text, nullable=True)       # v13.3: profil rasmi (kichik JPEG, data URL)
     avatar_v = Column(BigInteger, nullable=True)    # v13.3: rasm versiyasi (kesh uchun)
 
@@ -31,7 +37,20 @@ class Settings(Base):
 
     id = Column(Integer, primary_key=True, default=1)
     secret_password_hash = Column(String(255), nullable=False)
+    staff_att_deadline = Column(String(5), nullable=True)   # v13.48: o'qituvchi/xodimlar umumiy kelish vaqti
     att_deadline = Column(String(5), nullable=True)   # v12.6: maktab o'quvchilari kelish vaqti (HH:MM)
+    # v13.37: TELEGRAM BOT — yo'qlama PDF'ini yopiq guruhga yuborish (token faqat serverdagi .env da: TELEGRAM_BOT_TOKEN)
+    tg_chat_id = Column(String(32), nullable=True)        # ulangan guruh
+    tg_chat_title = Column(String(255), nullable=True)
+    tg_enabled = Column(Boolean, nullable=True)           # avtomatik yuborish yoqilganmi
+    tg_send_time = Column(String(5), nullable=True)       # HH:MM (Toshkent)
+    tg_days = Column(JSON, nullable=True)                 # [0..6] — 0 Dushanba
+    tg_last_sent = Column(String(10), nullable=True)      # oxirgi avtomatik yuborilgan kun (YYYY-MM-DD)
+    tg_last_result = Column(Text, nullable=True)          # oxirgi yuborish natijasi (matn)
+    tg_link_code = Column(String(12), nullable=True)      # guruhni ulash kodi (/ulash KOD)
+    tg_link_exp = Column(BigInteger, nullable=True)
+    tg_allow_ids = Column(JSON, nullable=True)            # v13.41: admin bo'lmasa ham botdan foydalana oladigan Telegram ID'lar
+    tg_writer_ids = Column(JSON, nullable=True)           # v13.42: bot orqali guruhga YOZA oladigan Telegram ID'lar (faqat shular)
     sms_template_parent = Column(Text, nullable=False, default=(  # v9.7: Eskiz'da tasdiqlanadigan matn
         "{ism} {familiya}, {oy} oyi uchun {summa} so'm to'lov qabul qilindi. Sana: {sana}. Rahmat! OLMOS XATAMOV maktabi"
     ))
@@ -47,6 +66,13 @@ class Settings(Base):
     sms_template_reminder = Column(Text, nullable=True)
     sms_template_overdue = Column(Text, nullable=True)
     sms_template_announce = Column(Text, nullable=True)
+    # v13.26: DASTURCHI — SMS hisobini to'ldirish sozlamalari (faqat dasturchi o'zgartiradi)
+    topup_min = Column(Integer, nullable=True)            # eng kam to'lov (standart 182000)
+    topup_fee = Column(Integer, nullable=True)            # Eskiz xizmat haqi (standart 82000)
+    topup_card = Column(String(40), nullable=True)        # karta raqami (dasturchi kartasi)
+    topup_card_name = Column(String(80), nullable=True)   # karta egasi ismi
+    topup_telegram = Column(String(64), nullable=True)    # chekni yuborish uchun Telegram username
+    feature_flags = Column(JSON, nullable=True)           # v13.26+: menyu bloklash/ochish (keyingi bosqich)
 
 
 class RahbarPhone(Base):
@@ -92,6 +118,7 @@ class Teacher(Base):
     position = Column(String(128), nullable=True)          # lavozim
     monthly_salary = Column(BigInteger, nullable=True)     # oylik maosh (so'm)
     can_expenses = Column(Boolean, nullable=False, default=False)   # v13.12: xodim o'z kabinetida xarajat kiritadi (bozorchi)
+    att_time = Column(String(5), nullable=True)   # v13.48: xodim yo'qlamasi — shu odamning kelish vaqti (HH:MM; bo'sh — umumiy/dars vaqti)
     perms = Column(JSON, nullable=True)   # v13.13: rahbar ochib bergan menyular ['pay','hist','bt','students','att','sms','exp']
     salary_start = Column(String(7), nullable=True)        # 'YYYY-MM' - qaysi oydan hisoblanadi
 
@@ -115,8 +142,25 @@ class Group(Base):
     day_type = Column(String(16), nullable=False)
     start_time = Column(String(8), nullable=False)  # "08:00"
     end_time = Column(String(8), nullable=False)    # "10:00"
+    # v13.57: tugagan guruh — ARXIV (hech narsa o'chmaydi: o'quvchilar ham, testlar ham guruhda qoladi)
+    archived_at = Column(BigInteger, nullable=True)
+    archived_by = Column(String(64), nullable=True)
 
     teacher = relationship("Teacher", back_populates="groups")
+
+
+class StudentGroupExtra(Base):
+    """v13.57: BIR O'QUVCHI — BITTA O'QITUVCHINING BIR NECHTA GURUHIDA. Asosiy guruh avvalgidek
+    (students.group_label / student_teachers.group_label), qo'shimcha guruhlar — shu jadvalda.
+    Hisob-kitobga (to'lov, ulush, kassa, balans) HECH QANDAY aloqasi yo'q."""
+    __tablename__ = "student_group_extras"
+    __table_args__ = (UniqueConstraint("student_id", "group_id", name="uq_student_group_extra"),)
+    id = Column(Integer, primary_key=True, index=True)
+    student_id = Column(Integer, ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True)
+    group_id = Column(Integer, ForeignKey("groups.id", ondelete="CASCADE"), nullable=False, index=True)
+    added_by = Column(String(64), nullable=True)
+    added_at = Column(BigInteger, nullable=True)
 
 
 class Student(Base):
@@ -499,6 +543,36 @@ class SchoolAttendance(Base):
     reason = Column(String(200), nullable=True)
     marked_by = Column(String(64), nullable=True)
     marked_at = Column(BigInteger, nullable=True)
+    # v13.17: tahrirlangan bo'lsa — kim, qachon va avval qanday edi
+    edited_at = Column(BigInteger, nullable=True)
+    edited_by = Column(String(64), nullable=True)
+    orig_status = Column(String(16), nullable=True)
+    orig_time = Column(String(5), nullable=True)
+
+
+class CashHandover(Base):
+    """v13.25: rahbar "Bugungi to'lovni oldim" tasdig'i — faqat belgi (kassa/ulush/balansga ta'sir qilmaydi).
+    upto_id gacha bo'lgan bugungi to'lovlar topshirilgan; bugungi tushum shundan keyingilaridan hisoblanadi."""
+    __tablename__ = "cash_handovers"
+    id = Column(Integer, primary_key=True, index=True)
+    at = Column(BigInteger, nullable=False, index=True)
+    by_user = Column(String(64), nullable=False)
+    upto_id = Column(Integer, nullable=False)
+    total = Column(BigInteger, nullable=False, default=0)
+    naxt = Column(BigInteger, nullable=False, default=0)
+    click = Column(BigInteger, nullable=False, default=0)
+    terminal = Column(BigInteger, nullable=False, default=0)
+    count = Column(Integer, nullable=False, default=0)
+    for_date = Column(String(10), nullable=True)   # v13.52: qaysi kun uchun ('YYYY-MM-DD'), 'all' — hammasi; eski yozuvlarda NULL
+
+
+class CashHandoverItem(Base):
+    """v13.52: rahbar aynan QAYSI to'lovlarni olgani (bir to'lov — bir marta). Faqat belgi — kassa/ulush/balansga ta'sir qilmaydi.
+    payment_id ga FK yo'q: to'lov o'chirilsa ham tarix buzilmaydi."""
+    __tablename__ = "cash_handover_items"
+    id = Column(Integer, primary_key=True, index=True)
+    handover_id = Column(Integer, ForeignKey("cash_handovers.id", ondelete="CASCADE"), nullable=False, index=True)
+    payment_id = Column(Integer, nullable=False, unique=True, index=True)
 
 
 # ============================================================ v13.0: CHAT (Telegram uslubida)
@@ -548,3 +622,173 @@ class ChatReaction(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     emoji = Column(String(16), nullable=False)
     created_at = Column(BigInteger, nullable=False)
+
+
+class ActivityLog(Base):
+    """v13.15: OXIRGI AMALLAR — tizimdagi har bir o'zgarish (kim, nima, qachon). 30 kun saqlanadi. Faqat rahbar ko'radi."""
+    __tablename__ = "activity_log"
+    id = Column(Integer, primary_key=True, index=True)
+    at = Column(BigInteger, nullable=False, index=True)          # ms
+    username = Column(String(64), nullable=True, index=True)
+    who = Column(String(200), nullable=True)                     # "Rahbar" / "Admin" / "Vali (Matematika o'qituvchisi)"
+    role = Column(String(60), nullable=True)
+    cat = Column(String(20), nullable=False, default="other", index=True)   # pay|stu|exp|sal|staff|login|set|sms|att|other
+    action = Column(String(80), nullable=False)                  # "PUT /api/payments/#"
+    title = Column(String(500), nullable=False)
+    details = Column(JSON, nullable=True)
+    entity = Column(String(30), nullable=True)
+    entity_id = Column(Integer, nullable=True)
+    ip = Column(String(64), nullable=True)
+    ua = Column(String(80), nullable=True)
+    status = Column(Integer, nullable=True)
+
+
+
+class SmsTopup(Base):
+    """v13.26: DASTURCHI — SMS hisobini to'ldirish.
+
+    Rahbar dasturchining kartasiga to'laydi (masalan 182 000 so'm). Shundan
+    {fee} (82 000) — dasturchining xizmat haqi, {to_eskiz} (100 000) — Eskiz
+    SMS hisobiga tushadigan pul. Dasturchi sahifasida "kutilmoqda" bo'lib
+    turadi; dasturchi pulni olib, Eskiz'ni to'ldirgach "done" qiladi.
+
+    MUHIM: bu OXMED kassasi/hisob-kitobiga MUTLAQO ta'sir qilmaydi — alohida.
+    """
+    __tablename__ = "sms_topups"
+    id = Column(Integer, primary_key=True, index=True)
+    at = Column(BigInteger, nullable=False, index=True)   # yaratilgan vaqt (ms)
+    amount = Column(Integer, nullable=False)              # rahbar to'lagan jami (masalan 182000)
+    to_eskiz = Column(Integer, nullable=False)           # Eskiz hisobiga tushadigan (100000)
+    fee = Column(Integer, nullable=False)                # dasturchi xizmat haqi (82000)
+    status = Column(String(16), nullable=False, default="pending")  # pending | done | canceled
+    by_user = Column(String(64), nullable=True)          # kim to'ladi (rahbar login)
+    by_who = Column(String(120), nullable=True)          # "Rahbar" / ism
+    note = Column(Text, nullable=True)
+    done_at = Column(BigInteger, nullable=True)
+    done_by = Column(String(64), nullable=True)          # dasturchi
+
+
+class TeacherTest(Base):
+    """v13.35: O'QITUVCHI TEST NATIJALARI — bitta guruhning bitta testi (variantli yoki yozma).
+    Hisob-kitob (to'lov, ulush, kassa, balans) bilan HECH QANDAY aloqasi yo'q."""
+    __tablename__ = "teacher_tests"
+    id = Column(Integer, primary_key=True, index=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True)
+    group_id = Column(Integer, ForeignKey("groups.id", ondelete="SET NULL"), nullable=True, index=True)  # NULL — guruhsizlar
+    group_label = Column(String(255), nullable=True)     # o'sha paytdagi guruh nomi (snapshot)
+    subject = Column(String(128), nullable=True)
+    teacher_name = Column(String(128), nullable=True)
+    kind = Column(String(16), nullable=False)            # 'variant' (A/B/C/D) | 'written' (yozma)
+    total = Column(Integer, nullable=False)              # savollar soni yoki maksimal ball
+    title = Column(String(160), nullable=True)           # mavzu (ixtiyoriy)
+    date = Column(String(10), nullable=False, index=True)  # YYYY-MM-DD
+    time = Column(String(5), nullable=True)              # HH:MM
+    created_at = Column(BigInteger, nullable=False)
+    updated_at = Column(BigInteger, nullable=True)
+    created_by = Column(String(64), nullable=True)
+
+
+class TeacherTestResult(Base):
+    __tablename__ = "teacher_test_results"
+    __table_args__ = (UniqueConstraint("test_id", "student_id", name="uq_test_student"),)
+    id = Column(Integer, primary_key=True, index=True)
+    test_id = Column(Integer, ForeignKey("teacher_tests.id", ondelete="CASCADE"), nullable=False, index=True)
+    student_id = Column(Integer, ForeignKey("students.id", ondelete="SET NULL"), nullable=True, index=True)
+    student_name = Column(String(260), nullable=False)   # "Familiya Ism" (snapshot)
+    score = Column(Float, nullable=True)                 # to'g'ri javoblar / ball; NULL — kelmadi
+    absent = Column(Boolean, nullable=False, default=False)
+    note = Column(String(200), nullable=True)
+    guest = Column(Boolean, nullable=False, default=False)   # boshqa guruhdan / tashqaridan qatnashgan
+
+
+class Prospect(Base):
+    """v13.47: YANGI O'QUVCHI (sinov darslari) — yozilib ketgan, lekin hali asosiy bazaga qo'shilmagan bola.
+    Bir necha darsga kelsa — "asosiy o'quvchilarga qo'shish" (students'ga o'tadi), kelmasa — arxiv.
+    HECH QACHON O'CHIRILMAYDI. Hisob-kitobga aloqasi yo'q."""
+    __tablename__ = "prospects"
+    id = Column(Integer, primary_key=True, index=True)
+    first_name = Column(String(128), nullable=False)
+    last_name = Column(String(128), nullable=False)
+    phone = Column(String(32), nullable=False)
+    phone2 = Column(String(32), nullable=True)
+    type = Column(String(16), nullable=True)                 # school | repetitor | NULL (hali noma'lum)
+    class_name = Column(String(16), nullable=True)
+    teacher_id = Column(Integer, nullable=True)              # FK yo'q — o'qituvchi o'chsa ham yozuv qoladi
+    group_id = Column(Integer, nullable=True)
+    teacher_name = Column(String(128), nullable=True)        # o'sha paytdagi nusxa (ko'rsatish uchun)
+    subject_name = Column(String(128), nullable=True)
+    group_label = Column(String(255), nullable=True)
+    come_date = Column(String(10), nullable=True)            # qaysi kuni keladi (YYYY-MM-DD)
+    come_time = Column(String(5), nullable=True)             # soat nechida (HH:MM)
+    note = Column(String(300), nullable=True)
+    visits = Column(JSON, nullable=True)                     # [{"date": "YYYY-MM-DD", "by": "admin"}]
+    status = Column(String(16), nullable=False, default="new", index=True)   # new | enrolled | archived
+    archive_reason = Column(String(200), nullable=True)
+    student_id = Column(Integer, nullable=True)              # asosiyga qo'shilgach — students.id
+    created_at = Column(BigInteger, nullable=False)
+    created_by = Column(String(64), nullable=True)
+    decided_at = Column(BigInteger, nullable=True)
+    decided_by = Column(String(64), nullable=True)
+
+
+class StaffAttendance(Base):
+    """v13.48: O'QITUVCHI VA XODIMLAR YO'QLAMASI — kim, qaysi kuni, soat nechida keldi/ketdi.
+    status: 'present' (vaqtida) | 'late' (kelish vaqtidan keyin) | 'absent' (kelmadi, sabab ixtiyoriy).
+    Hisob-kitobga (oylik, ulush, kassa) hech qanday aloqasi yo'q."""
+    __tablename__ = "staff_attendance"
+    __table_args__ = (UniqueConstraint("teacher_id", "date", name="uq_staff_att_teacher_date"),)
+    id = Column(Integer, primary_key=True, index=True)
+    teacher_id = Column(Integer, ForeignKey("teachers.id", ondelete="CASCADE"), nullable=False, index=True)
+    date = Column(String(10), nullable=False, index=True)      # YYYY-MM-DD (Toshkent)
+    status = Column(String(16), nullable=False)
+    time = Column(String(5), nullable=True)                    # kelgan vaqti
+    left_time = Column(String(5), nullable=True)               # ketgan vaqti (ixtiyoriy)
+    deadline = Column(String(5), nullable=True)                # o'sha kun kutilgan kelish vaqti
+    reason = Column(String(200), nullable=True)
+    marked_by = Column(String(64), nullable=True)
+    marked_at = Column(BigInteger, nullable=True)
+    edited_at = Column(BigInteger, nullable=True)
+    edited_by = Column(String(64), nullable=True)
+    orig_status = Column(String(16), nullable=True)
+    orig_time = Column(String(5), nullable=True)
+
+
+class Task(Base):
+    """v13.49: TOPSHIRIQLAR — rahbar xodim/o'qituvchi/adminga ish beradi.
+    status: open (bajarilishi kerak; qaytarilgan ham) | submitted (bajardim — tekshiruvda) | accepted (qabul qilindi)
+            | failed (bajara olmadi; sabab ixtiyoriy, bo'sh — "sababsiz") | canceled (rahbar bekor qildi).
+    Hech narsa o'chirilmaydi — tarix `history` da."""
+    __tablename__ = "tasks"
+    id = Column(Integer, primary_key=True, index=True)
+    batch = Column(String(32), nullable=True, index=True)          # bir nechta odamga bir vaqtda berilgan bo'lsa — umumiy belgi
+    title = Column(String(160), nullable=False)
+    description = Column(Text, nullable=True)
+    priority = Column(String(12), nullable=False, default="normal")  # normal | high | urgent
+    assignee_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    assignee_name = Column(String(160), nullable=True)
+    due_date = Column(String(10), nullable=True)                    # YYYY-MM-DD (Toshkent)
+    due_time = Column(String(5), nullable=True)                     # HH:MM (ixtiyoriy)
+    status = Column(String(16), nullable=False, default="open", index=True)
+    done_note = Column(String(500), nullable=True)                  # xodim "bajardim" izohi
+    fail_reason = Column(String(500), nullable=True)                # bajarmagan sababi (bo'sh — sababsiz)
+    boss_note = Column(String(500), nullable=True)                  # rahbarning oxirgi izohi (qaytarish/qabul)
+    returned_count = Column(Integer, nullable=False, default=0)
+    created_by = Column(String(64), nullable=True)
+    created_at = Column(BigInteger, nullable=False)
+    updated_at = Column(BigInteger, nullable=False)
+    seen_at = Column(BigInteger, nullable=True)
+    done_at = Column(BigInteger, nullable=True)
+    decided_at = Column(BigInteger, nullable=True)
+    history = Column(JSON, nullable=True)                           # [{at, by, who, action, note}]
+
+
+class TaskEvent(Base):
+    """v13.49: topshiriq bildirishnomalari — kimga (user_id), nima bo'ldi; ilovada ovoz+vibratsiya, yopiq bo'lsa push."""
+    __tablename__ = "task_events"
+    id = Column(Integer, primary_key=True, index=True)
+    task_id = Column(Integer, ForeignKey("tasks.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    kind = Column(String(16), nullable=False)       # new | edit | submitted | failed | accepted | returned | canceled | reminder
+    text = Column(String(300), nullable=False)
+    at = Column(BigInteger, nullable=False)
+    read = Column(Boolean, nullable=False, default=False)

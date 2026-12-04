@@ -20,3 +20,9 @@ __pycache__/
 *.tar.gz
 node_modules/
 *.zip
+
+# Mac zaxira nusxalari
+_backup_*/
+.tg_bot.lock
+
+backend/.last_backup.json

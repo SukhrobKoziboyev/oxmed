@@ -8,8 +8,20 @@ from ..database import get_db
 from ..utils import format_group_label, now_timestamp_ms, utc_naive_to_uz_string
 from ..student_links import find_duplicates, canon, phone9, duplicate_pairs, student_teachers, who_label
 from ..utils import ts_to_uz_datestring
+from ..audit import note as audit_note, money as _m
 
 router = APIRouter(prefix="/api/students", tags=["students"])
+
+
+def _stu_where(s: models.Student) -> str:
+    if s.type == "school":
+        return f"maktab, {s.class_name or ''}".strip(", ")
+    return ", ".join(x for x in ("repetitor", s.subject_name, s.teacher_name, s.group_label) if x)
+
+
+def _stu_snap(s: models.Student) -> dict:
+    return {"Ism": s.first_name, "Familiya": s.last_name, "Telefon": s.phone, "Qo'shimcha telefon": s.phone2 or "",
+            "Turi": "Maktab" if s.type == "school" else "Repetitor", "Sinf / fan": _stu_where(s)}
 
 
 def _student_to_out(s: models.Student) -> schemas.StudentOut:
@@ -53,15 +65,27 @@ def list_students(
                      .join(models.PaymentAllocation, models.PaymentAllocation.payment_id == models.Payment.id)
                      .filter(models.Payment.student_id.isnot(None), models.PaymentAllocation.teacher_id.isnot(None)).distinct().all()):
         tmap.setdefault(sid, []).append((tid, None, "pay"))
+    # v13.57: qo'shimcha guruhlar (bir o'quvchi bitta o'qituvchining bir nechta guruhida)
+    xg = {}
+    for e, g in (db.query(models.StudentGroupExtra, models.Group).join(models.Group, models.Group.id == models.StudentGroupExtra.group_id)
+                 .filter(models.Group.archived_at.is_(None)).all()):
+        xg.setdefault((e.student_id, e.teacher_id), []).append(format_group_label(g))
+    from ..student_links import who_label
+    wl = {}   # v13.60: kim qo'shgan (har login bir marta so'raladi)
     out = []
     for s in students:
         o = _student_to_out(s)
+        if s.added_by not in wl:
+            wl[s.added_by] = who_label(db, s.added_by) if s.added_by else ""
+        o.added_by_name = wl[s.added_by]
         res, seen = [], set()
         for tid, gl, src in tmap.get(s.id, []):
             if tid in teachers and tid not in seen:
                 seen.add(tid)
                 t = teachers[tid]
-                res.append({"id": tid, "name": t.name, "subject": t.subject.name if t.subject else "", "group": gl, "source": src})
+                gs = ([gl] if gl else []) + [x for x in xg.get((s.id, tid), []) if x != gl]
+                res.append({"id": tid, "name": t.name, "subject": t.subject.name if t.subject else "", "group": gl or (gs[0] if gs else None),
+                            "groups": gs, "source": src})
         o.teachers = res
         out.append(o)
     return out
@@ -112,6 +136,8 @@ def create_student(
             db.add(student)
             db.commit()
             db.refresh(student)
+            audit_note(f"O'quvchi qo'shdi: {student.last_name} {student.first_name} ({_stu_where(student)}), tel {student.phone}",
+                       cat="stu", entity="student", entity_id=student.id, details=_stu_snap(student))
             return _student_to_out(student)
         teacher = db.query(models.Teacher).filter(models.Teacher.id == payload.teacher_id).first()
         if not teacher:
@@ -130,6 +156,8 @@ def create_student(
     db.add(student)
     db.commit()
     db.refresh(student)
+    audit_note(f"O'quvchi qo'shdi: {student.last_name} {student.first_name} ({_stu_where(student)}), tel {student.phone}",
+               cat="stu", entity="student", entity_id=student.id, details=_stu_snap(student))
     return _student_to_out(student)
 
 
@@ -154,6 +182,7 @@ def edit_student(
         raise HTTPException(status_code=400, detail="Ism va familiyani kiriting!")
     if len("".join(ch for ch in phone if ch.isdigit())) < 9:
         raise HTTPException(status_code=400, detail="Telefon raqamini to'g'ri kiriting!")
+    _before = _stu_snap(student)
 
     # v11.8: tahrirlab boshqa o'quvchi bilan bir xil qilib qo'yib bo'lmaydi (o'xshash bo'lsa — avval so'raymiz)
     changed = (canon(first), canon(last), phone9(phone)) != (canon(student.first_name), canon(student.last_name), phone9(student.phone))
@@ -179,7 +208,71 @@ def edit_student(
 
     db.commit()
     db.refresh(student)
+    _after = _stu_snap(student)
+    _chg = [f"{k}: {_before[k] or '—'} → {_after[k] or '—'}" for k in _before if _before[k] != _after[k]]
+    audit_note(f"O'quvchi ma'lumotini tahrirladi: {student.last_name} {student.first_name} — " + ("; ".join(_chg) if _chg else "o'zgarishsiz"),
+               cat="stu", entity="student", entity_id=student.id, details={"Oldin": _before, "Keyin": _after})
     return _student_to_out(student)
+
+
+# =====================================================================
+# v13.47: REPETITOR ↔ MAKTAB — o'quvchini boshqa turga o'tkazish. O'quvchi O'CHIRILMAYDI va qayta yaratilmaydi:
+# to'lovlari, ulushlar, qarzlar, yo'qlama tarixi joyida (eski to'lovlarda o'sha paytdagi turi saqlanadi).
+# =====================================================================
+class ChangeTypeIn(BaseModel):
+    type: str                          # school | repetitor
+    class_name: Optional[str] = None   # maktabga o'tganda — majburiy
+    teacher_id: Optional[int] = None   # repetitorga o'tganda — ixtiyoriy
+    group_id: Optional[int] = None
+
+
+@router.post("/{student_id}/change-type")
+def change_type(student_id: int, payload: ChangeTypeIn, current_user: models.User = Depends(auth.require_perm('students')),
+                db: Session = Depends(get_db)):
+    st = db.query(models.Student).filter(models.Student.id == student_id).first()
+    if not st:
+        raise HTTPException(status_code=404, detail="O'quvchi topilmadi!")
+    if st.archived_at is not None:
+        raise HTTPException(status_code=400, detail="Bu o'quvchi arxivda — avval arxivdan qaytaring")
+    if payload.type not in ("school", "repetitor"):
+        raise HTTPException(status_code=400, detail="Turi noto'g'ri!")
+    if payload.type == st.type:
+        raise HTTPException(status_code=400, detail="O'quvchi allaqachon shu turda")
+    before = _stu_where(st)
+    removed_links = []
+    if payload.type == "school":
+        cls = (payload.class_name or "").strip()
+        if not cls:
+            raise HTTPException(status_code=400, detail="Sinfni tanlang!")
+        st.type, st.class_name = "school", cls[:16]
+        st.subject_name = st.teacher_name = st.group_label = None
+        # repetitor o'qituvchilar ro'yxatidan chiqadi (bog'lanishlar); to'lovdan ajratilgan ulushlar tarixi joyida
+        for link in db.query(models.StudentTeacher).filter(models.StudentTeacher.student_id == st.id).all():
+            t = db.query(models.Teacher).filter(models.Teacher.id == link.teacher_id).first()
+            removed_links.append(t.name if t else str(link.teacher_id))
+            db.delete(link)
+    else:
+        st.type, st.class_name = "repetitor", None
+        st.subject_name = st.teacher_name = st.group_label = None
+        if payload.teacher_id:
+            teacher = db.query(models.Teacher).filter(models.Teacher.id == payload.teacher_id).first()
+            if not teacher or teacher.is_staff or not teacher.subject:
+                raise HTTPException(status_code=400, detail="O'qituvchi topilmadi!")
+            group = None
+            if payload.group_id:
+                group = db.query(models.Group).filter(models.Group.id == payload.group_id).first()
+                if not group or group.teacher_id != teacher.id:
+                    raise HTTPException(status_code=400, detail="Guruh topilmadi yoki bu o'qituvchiga tegishli emas!")
+            st.subject_name, st.teacher_name = teacher.subject.name, teacher.name
+            st.group_label = format_group_label(group) if group else None
+        elif payload.group_id:
+            raise HTTPException(status_code=400, detail="Guruh tanlash uchun avval o'qituvchini tanlang!")
+    db.commit()
+    db.refresh(st)
+    audit_note(f"O'quvchi turini o'zgartirdi: {st.last_name} {st.first_name} — {before} → {_stu_where(st)}"
+               + (f" (o'qituvchilar ro'yxatidan chiqdi: {', '.join(removed_links)})" if removed_links else "")
+               + " — to'lovlar va tarix saqlandi", cat="stu", entity="student", entity_id=st.id)
+    return _student_to_out(st)
 
 
 # =====================================================================
@@ -231,6 +324,8 @@ def archive_student(student_id: int, payload: ArchiveIn, current_user: models.Us
     st.archived_at, st.archived_by, st.archive_reason, st.archive_kind = now, current_user.username, reason, kind
     db.add(models.StudentArchiveLog(student_id=st.id, action=("graduate" if kind == "graduated" else "archive"), at=now,
                                     by=current_user.username, reason=reason, teachers=snap))
+    audit_note((f"O'quvchini \"Bitirganlar\"ga o'tkazdi: " if kind == "graduated" else "O'quvchini arxivga o'tkazdi (markazdan ketdi): ")
+               + f"{st.last_name} {st.first_name}" + (f" — sabab: {reason}" if reason else ""), cat="stu", entity="student", entity_id=st.id)
     db.commit()
     return {"ok": True, "archived_at": ts_to_uz_datestring(now)}
 
@@ -252,6 +347,7 @@ def restore_student(student_id: int, current_user: models.User = Depends(auth.re
         st.teacher_name = st.subject_name = st.group_label = None
     db.query(models.StudentTeacher).filter(models.StudentTeacher.student_id == st.id).delete(synchronize_session=False)
     db.add(models.StudentArchiveLog(student_id=st.id, action="restore", at=now, by=current_user.username))
+    audit_note(f"O'quvchini arxivdan qaytardi: {st.last_name} {st.first_name}", cat="stu", entity="student", entity_id=st.id)
     db.commit()
     return {"ok": True, "returned_at": ts_to_uz_datestring(now)}
 
@@ -397,6 +493,30 @@ def merge_student(
     if not dst.phone2 and phone9(src.phone) and phone9(src.phone) != phone9(dst.phone):
         dst.phone2 = src.phone
     db.query(models.SmsLog).filter(models.SmsLog.student_id == src.id).update({"student_id": dst.id}, synchronize_session=False)
+    # v13.57: qo'shimcha guruhlar
+    got_g = {e.group_id for e in db.query(models.StudentGroupExtra).filter(models.StudentGroupExtra.student_id == dst.id).all()}
+    for e in db.query(models.StudentGroupExtra).filter(models.StudentGroupExtra.student_id == src.id).all():
+        if e.group_id in got_g:
+            db.delete(e)
+        else:
+            e.student_id = dst.id
+            got_g.add(e.group_id)
+    # v13.56: kabinet logini, test natijalari, maktab yo'qlamasi ham qoladiganiga o'tadi (bir xil kun/test bo'lsa — qoladiganiniki)
+    if not db.query(models.User).filter(models.User.role == auth.ROLE_STUDENT, models.User.student_id == dst.id).first():
+        db.query(models.User).filter(models.User.role == auth.ROLE_STUDENT, models.User.student_id == src.id).update(
+            {"student_id": dst.id}, synchronize_session=False)
+    got_t = {r.test_id for r in db.query(models.TeacherTestResult).filter(models.TeacherTestResult.student_id == dst.id).all()}
+    for r in db.query(models.TeacherTestResult).filter(models.TeacherTestResult.student_id == src.id).all():
+        if r.test_id not in got_t:
+            r.student_id = dst.id
+            got_t.add(r.test_id)
+    got_d = {a.date for a in db.query(models.SchoolAttendance).filter(models.SchoolAttendance.student_id == dst.id).all()}
+    for a in db.query(models.SchoolAttendance).filter(models.SchoolAttendance.student_id == src.id).all():
+        if a.date not in got_d:
+            a.student_id = dst.id
+            got_d.add(a.date)
+    audit_note(f"Ikki o'quvchini birlashtirdi: {src.last_name} {src.first_name} → {dst.last_name} {dst.first_name} ({moved_pay} ta to'lov o'tdi)",
+               cat="stu", entity="student", entity_id=dst.id)
     db.flush()
     db.delete(src)
     db.commit()
@@ -415,6 +535,9 @@ def delete_student(
 
     full_name = f"{student.first_name} {student.last_name}"
     related_payments = db.query(models.Payment).filter(models.Payment.student_name == full_name).all()
+    audit_note(f"O'quvchini o'chirdi: {student.last_name} {student.first_name} ({_stu_where(student)})"
+               + (f" va uning {len(related_payments)} ta to'lovi ({_m(sum(int(p.amount) for p in related_payments))} so'm)" if related_payments else "")
+               + " — Qayta tiklash bo'limiga tushdi", cat="stu", entity="student", entity_id=student.id, details=_stu_snap(student))
 
     # Recycle bin'ga saqlash
     student_snapshot = _student_to_out(student).dict()

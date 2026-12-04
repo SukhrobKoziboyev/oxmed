@@ -137,6 +137,7 @@ class TeacherOut(BaseModel):
     phone: Optional[str] = None  # v11.16
     perms: List[str] = []                  # v13.13: rahbar ochib bergan menyular
     monthly_salary: Optional[int] = None   # v13.13: qo'shimcha oylik (masalan adminlik)
+    archived_groups: int = 0               # v13.57: arxivdagi guruhlar soni
 
     class Config:
         from_attributes = True
@@ -200,6 +201,7 @@ class StudentOut(BaseModel):
     added_at: str
     teachers: list = []   # v10.9: [{id, name, subject}] — qaysi o'qituvchilarda o'qiydi
     returned_at: Optional[str] = None   # v12.5: arxivdan qaytgan sana
+    added_by_name: Optional[str] = None   # v13.60: kim qo'shgan — "Rahbar" / "Admin" / "Vali (Matematika o'qituvchisi)"
 
     class Config:
         from_attributes = True
@@ -428,6 +430,9 @@ class TeacherDashboardStudentOut(BaseModel):
     payments: list = []   # v10.8: [{month, amount, date_str}] — eng yangisi birinchi
     source: str = "own"  # v10.9: own | link | pay
     added_by: Optional[str] = None
+    class_name: Optional[str] = None   # v13.35: sinfi (bo'lsa)
+    phone2: Optional[str] = None
+    groups: List[str] = []   # v13.57: shu o'qituvchidagi hamma guruhlari (asosiy + qo'shimcha)
 
 
 class TeacherDashboardOut(BaseModel):
